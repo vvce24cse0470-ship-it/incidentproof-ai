@@ -1,0 +1,978 @@
+import express, { Request, Response } from 'express';
+import fs from 'fs';
+import JSZip from 'jszip';
+import path from 'path';
+import { runEvaluationSuite } from '../agent/evaluator.ts';
+import { SimulatedGeminiFailure } from '../agent/geminiClient.ts';
+import { runInvestigationWorkflow } from '../agent/orchestrator.ts';
+import { computeProposalHash } from '../agent/safety.ts';
+import { SimulatedFailureTarget, updateTicketStatusWithApproval } from '../agent/tools.ts';
+import {
+  AuthenticatedRequest,
+  authenticateReviewer,
+  checkAuthRateLimit,
+  checkCsrfOrigin,
+  claimFirstReviewer,
+  clearAuthFailures,
+  clearReviewerSession,
+  createSessionForReviewer,
+  getReviewerFromRequest,
+  hasClaimedReviewer,
+  isEnvPasscodeConfigured,
+  recordAuthFailure,
+  requireReviewerAuth,
+} from '../auth/reviewerAuth.ts';
+import { ALLOWED_LAB_SERVICES, REPO_ROOT } from '../config.ts';
+import { getDb, logAudit } from '../db/database.ts';
+import {
+  executeApprovedRemediationInLab,
+  FAILURE_SCENARIO_CATALOG,
+  getLabLogs,
+  getLabSnapshot,
+  resetLabToHealthy,
+  rollbackLabToSnapshot,
+  runLiveLabProbe,
+  triggerFailureScenario,
+} from '../lab/incidentLab.ts';
+import { hybridSearchWithAnalysis, readKbDoc } from '../rag/hybridSearch.ts';
+import { parseCsvRows } from '../rag/ingest.ts';
+import {
+  FailureScenarioId,
+  InvestigationReport,
+  PostRemediationVerification,
+  RemediationDryRunReport,
+  RemediationPlan,
+  SupportedLanguage,
+} from '../types.ts';
+
+export const apiRouter = express.Router();
+
+const ZIP_EXCLUDED_DIRS = new Set(['node_modules', 'dist', '.git', '.venv', '__pycache__', '.aistudio']);
+const ZIP_EXCLUDED_FILES = new Set([
+  '.env',
+  'incidentproof.db',
+  'incidentproof.db-shm',
+  'incidentproof.db-wal',
+  'resolveflow.db',
+  'resolveflow.db-shm',
+  'resolveflow.db-wal',
+]);
+
+function addDirToZip(zip: JSZip, dirAbs: string, relBase: string): void {
+  const entries = fs.readdirSync(dirAbs, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+  for (const entry of entries) {
+    if (ZIP_EXCLUDED_DIRS.has(entry.name)) continue;
+    const full = path.join(dirAbs, entry.name);
+    const rel = relBase ? `${relBase}/${entry.name}` : entry.name;
+    if (entry.isDirectory()) {
+      addDirToZip(zip, full, rel);
+    } else if (entry.isFile()) {
+      if (ZIP_EXCLUDED_FILES.has(entry.name) || entry.name.endsWith('.zip') || entry.name === '.DS_Store') continue;
+      zip.file(rel, fs.readFileSync(full));
+    }
+  }
+}
+
+// Dynamic Project ZIP Export
+apiRouter.get('/export-zip', async (_req: Request, res: Response) => {
+  try {
+    const zip = new JSZip();
+    addDirToZip(zip, REPO_ROOT, '');
+    const buffer = await zip.generateAsync({
+      type: 'nodebuffer',
+      compression: 'DEFLATE',
+      compressionOptions: { level: 6 },
+    });
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', 'attachment; filename="incidentproof-ai.zip"');
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Content-Length', String(buffer.length));
+    res.send(buffer);
+  } catch {
+    res.status(500).json({ error: 'Failed to generate project ZIP archive.' });
+  }
+});
+
+// Controlled Incident Lab Endpoints
+apiRouter.all('/lab/probe/:service', (req: Request, res: Response) => {
+  const service = String(req.params.service || '').trim();
+  if (!(ALLOWED_LAB_SERVICES as readonly string[]).includes(service)) {
+    res.status(404).json({ error: `Unknown lab service '${service}'.` });
+    return;
+  }
+  const probe = runLiveLabProbe(service);
+  res.status(probe.actualStatus).json({
+    synthetic: true,
+    probe,
+  });
+});
+
+apiRouter.get('/lab/state', (_req: Request, res: Response) => {
+  const snapshot = getLabSnapshot();
+  const logs = getLabLogs({ limit: 50 });
+  res.json({
+    snapshot,
+    catalog: FAILURE_SCENARIO_CATALOG,
+    logs,
+  });
+});
+
+apiRouter.post('/lab/trigger', (req: Request, res: Response) => {
+  if (!checkCsrfOrigin(req)) {
+    res.status(403).json({ error: 'CSRF validation failed.' });
+    return;
+  }
+  const { scenarioId, injectMaliciousLog, createTicket } = (req.body || {}) as {
+    scenarioId?: FailureScenarioId;
+    injectMaliciousLog?: boolean;
+    createTicket?: boolean;
+  };
+  const valid = FAILURE_SCENARIO_CATALOG.some((s) => s.id === scenarioId);
+  if (!scenarioId || !valid) {
+    res.status(400).json({ error: 'Valid failure scenarioId is required.' });
+    return;
+  }
+  const result = triggerFailureScenario(scenarioId, createTicket !== false, Boolean(injectMaliciousLog));
+  res.json({
+    ok: true,
+    ...result,
+    logs: getLabLogs({ limit: 50 }),
+  });
+});
+
+apiRouter.post('/lab/reset', (req: Request, res: Response) => {
+  if (!checkCsrfOrigin(req)) {
+    res.status(403).json({ error: 'CSRF validation failed.' });
+    return;
+  }
+  const snapshot = resetLabToHealthy(true);
+  res.json({
+    ok: true,
+    snapshot,
+    logs: getLabLogs({ limit: 50 }),
+  });
+});
+
+apiRouter.post('/lab/rollback/:snapshotId', requireReviewerAuth, (req: AuthenticatedRequest, res: Response) => {
+  const reviewer = req.reviewer!;
+  const snapshotId = String(req.params.snapshotId || '').trim();
+  const result = rollbackLabToSnapshot(snapshotId, reviewer.email);
+  if (!result.ok) {
+    res.status(404).json({ error: result.error || 'Snapshot rollback failed.' });
+    return;
+  }
+  res.json({
+    ok: true,
+    snapshotId,
+    snapshot: getLabSnapshot(),
+    logs: getLabLogs({ limit: 50 }),
+  });
+});
+
+// Reviewer Authentication & Session Routes
+apiRouter.get('/auth/status', (req: Request, res: Response) => {
+  const reviewer = getReviewerFromRequest(req);
+  res.json({
+    envPasscodeConfigured: isEnvPasscodeConfigured(),
+    hasClaimedReviewer: hasClaimedReviewer(),
+    authenticated: Boolean(reviewer),
+    reviewer,
+  });
+});
+
+apiRouter.post('/auth/setup', (req: Request, res: Response) => {
+  if (!checkCsrfOrigin(req)) {
+    res.status(403).json({ error: 'CSRF validation failed.' });
+    return;
+  }
+  const clientKey = req.ip || 'local';
+  const limit = checkAuthRateLimit(clientKey);
+  if (!limit.allowed) {
+    res.status(429).json({ error: `Too many authentication attempts. Retry in ${limit.retryAfterSec}s.` });
+    return;
+  }
+  const { name, email, passcode } = (req.body || {}) as { name?: string; email?: string; passcode?: string };
+  const result = claimFirstReviewer({
+    name: String(name || ''),
+    email: String(email || ''),
+    passcode: String(passcode || ''),
+  });
+  if (!result.ok || !result.reviewer) {
+    recordAuthFailure(clientKey);
+    res.status(400).json({ error: result.error || 'Unable to register first reviewer.' });
+    return;
+  }
+  clearAuthFailures(clientKey);
+  createSessionForReviewer(result.reviewer.id, req, res);
+  res.json({ ok: true, reviewer: result.reviewer });
+});
+
+apiRouter.post('/auth/login', (req: Request, res: Response) => {
+  if (!checkCsrfOrigin(req)) {
+    res.status(403).json({ error: 'CSRF validation failed.' });
+    return;
+  }
+  const clientKey = req.ip || 'local';
+  const limit = checkAuthRateLimit(clientKey);
+  if (!limit.allowed) {
+    res.status(429).json({ error: `Too many failed login attempts. Retry in ${limit.retryAfterSec}s.` });
+    return;
+  }
+  const { email, passcode, name } = (req.body || {}) as { email?: string; passcode?: string; name?: string };
+  const result = authenticateReviewer({
+    email: String(email || ''),
+    passcode: String(passcode || ''),
+    name: name ? String(name) : undefined,
+  });
+  if (!result.ok || !result.reviewer) {
+    recordAuthFailure(clientKey);
+    res.status(401).json({ error: result.error || 'Invalid credentials.' });
+    return;
+  }
+  clearAuthFailures(clientKey);
+  createSessionForReviewer(result.reviewer.id, req, res);
+  res.json({ ok: true, reviewer: result.reviewer });
+});
+
+apiRouter.post('/auth/logout', (req: Request, res: Response) => {
+  if (!checkCsrfOrigin(req)) {
+    res.status(403).json({ error: 'CSRF validation failed.' });
+    return;
+  }
+  clearReviewerSession(req, res);
+  res.json({ ok: true });
+});
+
+// Dashboard Overview & Metrics
+apiRouter.get('/dashboard', (_req: Request, res: Response) => {
+  const db = getDb();
+  const ticketStats = db
+    .prepare(
+      `SELECT
+        COUNT(*) as total,
+        SUM(CASE WHEN status = 'resolved' THEN 1 ELSE 0 END) as resolved,
+        SUM(CASE WHEN status IN ('pending_approval', 'escalated') THEN 1 ELSE 0 END) as reviewRequired
+      FROM tickets`
+    )
+    .get() as { total: number; resolved: number; reviewRequired: number };
+
+  const invRows = db
+    .prepare(
+      'SELECT id, ticket_id, status, decision_json, execution_ms, manual_baseline_min, created_at FROM investigations ORDER BY created_at DESC'
+    )
+    .all() as Array<{
+    id: string;
+    ticket_id: string;
+    status: string;
+    decision_json: string;
+    execution_ms: number;
+    manual_baseline_min: number;
+    created_at: string;
+  }>;
+
+  const uniqueInvestigated = new Set(invRows.map((r) => r.ticket_id)).size;
+  const avgMs = invRows.length > 0 ? Math.round(invRows.reduce((s, r) => s + r.execution_ms, 0) / invRows.length) : 0;
+  const totalSavedMin = invRows.reduce((s, r) => s + Math.max(0, r.manual_baseline_min - r.execution_ms / 60000), 0);
+
+  const confBuckets = { high: 0, medium: 0, low: 0 };
+  for (const r of invRows) {
+    const d = JSON.parse(r.decision_json || '{}') as { confidence?: number };
+    const c = Number(d.confidence ?? 0);
+    if (c >= 0.8) confBuckets.high++;
+    else if (c >= 0.6) confBuckets.medium++;
+    else confBuckets.low++;
+  }
+
+  const pendingApprovals = (
+    db.prepare("SELECT COUNT(*) as cnt FROM approvals WHERE status = 'pending'").get() as { cnt: number }
+  ).cnt;
+
+  const recentAudit = db
+    .prepare('SELECT * FROM audit_log ORDER BY id DESC LIMIT 20')
+    .all() as Array<Record<string, unknown>>;
+
+  const baselineRow = db.prepare("SELECT value FROM user_preferences WHERE key = 'manual_baseline_minutes'").get() as
+    | { value: string }
+    | undefined;
+
+  res.json({
+    metrics: {
+      totalTickets: ticketStats.total || 0,
+      ticketsInvestigated: uniqueInvestigated,
+      totalInvestigationsRun: invRows.length,
+      ticketsResolved: ticketStats.resolved || 0,
+      humanReviewRequired: (ticketStats.reviewRequired || 0) + pendingApprovals,
+      pendingApprovals,
+      avgInvestigationMs: avgMs,
+      estimatedTimeSavedMinutes: Math.round(totalSavedMin * 10) / 10,
+      manualBaselineMinutes: Number(baselineRow?.value || 28),
+    },
+    confidenceDistribution: confBuckets,
+    recentActivity: recentAudit.map((a) => ({
+      id: a.id,
+      timestamp: a.timestamp,
+      actor: a.actor,
+      action: a.action,
+      targetId: a.target_id,
+      details: JSON.parse(String(a.details_json || '{}')),
+    })),
+  });
+});
+
+// Tickets / Incident Records CRUD & CSV Upload
+apiRouter.get('/tickets', (req: Request, res: Response) => {
+  const db = getDb();
+  const company = String(req.query.company || '').trim();
+  const status = String(req.query.status || '').trim();
+  const q = String(req.query.q || '').trim().toLowerCase();
+
+  let sql = 'SELECT * FROM tickets WHERE 1=1';
+  const params: string[] = [];
+  if (company && company !== 'all') {
+    sql += ' AND company = ?';
+    params.push(company);
+  }
+  if (status && status !== 'all') {
+    sql += ' AND status = ?';
+    params.push(status);
+  }
+  sql += " ORDER BY CASE WHEN source = 'lab' THEN 0 WHEN id = 'TKT-1042' THEN 1 ELSE 2 END, row_index DESC LIMIT 250";
+
+  let rows = db.prepare(sql).all(...params) as Array<Record<string, unknown>>;
+  if (q) {
+    rows = rows.filter(
+      (r) =>
+        String(r.id).toLowerCase().includes(q) ||
+        String(r.subject).toLowerCase().includes(q) ||
+        String(r.issue).toLowerCase().includes(q) ||
+        String(r.error_code).toLowerCase().includes(q)
+    );
+  }
+  res.json({
+    tickets: rows.map((r) => ({
+      id: r.id,
+      rowIndex: r.row_index,
+      customerName: r.customer_name,
+      customerEmail: r.customer_email,
+      company: r.company,
+      subject: r.subject,
+      issue: r.issue,
+      errorCode: r.error_code,
+      environment: r.environment,
+      technicalLogs: r.technical_logs,
+      status: r.status,
+      priority: r.priority,
+      productArea: r.product_area,
+      requestType: r.request_type,
+      source: r.source,
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+    })),
+  });
+});
+
+apiRouter.post('/tickets/upload-csv', (req: Request, res: Response) => {
+  if (!checkCsrfOrigin(req)) {
+    res.status(403).json({ error: 'CSRF validation failed.' });
+    return;
+  }
+  const { csvText } = (req.body || {}) as { csvText?: string };
+  if (!csvText || typeof csvText !== 'string' || csvText.length > 2_000_000) {
+    res.status(400).json({ error: 'Valid csvText string (<= 2MB) is required.' });
+    return;
+  }
+  const rows = parseCsvRows(csvText);
+  if (rows.length === 0) {
+    res.status(400).json({ error: 'No valid ticket rows found in uploaded CSV.' });
+    return;
+  }
+  const db = getDb();
+  const maxRow = db.prepare('SELECT COALESCE(MAX(row_index), 3000) as m FROM tickets').get() as { m: number };
+  let nextIdx = Math.max(3001, maxRow.m + 1);
+  const now = new Date().toISOString();
+  const ins = db.prepare(
+    `INSERT INTO tickets (
+      id, row_index, customer_name, customer_email, company, subject, issue,
+      error_code, environment, technical_logs, status, priority, product_area, request_type, source, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, 'general', 'product_issue', 'csv_upload', ?, ?)`
+  );
+
+  const insertedIds: string[] = [];
+  for (const r of rows.slice(0, 100)) {
+    const issue = r.Issue || r.issue || '';
+    const subject = r.Subject || r.subject || 'Uploaded Incident/Ticket';
+    if (!issue.trim() && !subject.trim()) continue;
+    const rawId = (r.TicketId || r.ticket_id || r.id || `TKT-${nextIdx}`).trim().slice(0, 32);
+    const id = /^[A-Z0-9_-]+$/i.test(rawId) ? rawId.toUpperCase() : `TKT-${nextIdx}`;
+    const company = (r.Company || r.company || 'PlatformSRE').slice(0, 40);
+    const email = (r.Email || r.email || `user.${nextIdx}@example-upload.com`).slice(0, 120);
+    const errCode = (r.ErrorCode || r.error_code || '').slice(0, 48);
+    const priority = (r.Priority || r.priority || 'medium').toLowerCase();
+    try {
+      ins.run(
+        id,
+        nextIdx,
+        (r.CustomerName || `Operator ${nextIdx}`).slice(0, 80),
+        email,
+        company,
+        subject.slice(0, 200),
+        issue.slice(0, 4000),
+        errCode,
+        'CSV Upload',
+        errCode ? `[UPLOAD] Error code reported: ${errCode}` : '',
+        ['critical', 'high', 'medium', 'low'].includes(priority) ? priority : 'medium',
+        now,
+        now
+      );
+      insertedIds.push(id);
+      nextIdx++;
+    } catch {
+      // Skip duplicate IDs
+    }
+  }
+  logAudit('user', 'csv_tickets_uploaded', 'tickets', { count: insertedIds.length });
+  res.json({ imported: insertedIds.length, ticketIds: insertedIds });
+});
+
+// Live SSE Agent Investigation Endpoint
+apiRouter.post('/agent/investigate-stream', async (req: Request, res: Response) => {
+  if (!checkCsrfOrigin(req)) {
+    res.status(403).json({ error: 'CSRF validation failed.' });
+    return;
+  }
+  const { userRequest, ticketId, language, allowWebSearch, simulateFailure, simulateGeminiFailure } = (req.body || {}) as {
+    userRequest?: string;
+    ticketId?: string;
+    language?: SupportedLanguage;
+    allowWebSearch?: boolean;
+    simulateFailure?: SimulatedFailureTarget;
+    simulateGeminiFailure?: SimulatedGeminiFailure;
+  };
+
+  if (!userRequest || typeof userRequest !== 'string' || !userRequest.trim() || userRequest.length > 4000) {
+    res.status(400).json({ error: 'Valid userRequest (1..4000 chars) is required.' });
+    return;
+  }
+
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+
+  const sendEvent = (type: string, data: unknown) => {
+    res.write(`data: ${JSON.stringify({ type, data })}\n\n`);
+  };
+
+  try {
+    const result = await runInvestigationWorkflow({
+      userRequest: userRequest.trim(),
+      ticketId: ticketId ? String(ticketId).trim() : undefined,
+      language: language === 'kn' ? 'kn' : language === 'en' ? 'en' : undefined,
+      allowWebSearch: Boolean(allowWebSearch),
+      simulateFailure,
+      simulateGeminiFailure,
+      onEvent: (ev) => sendEvent(ev.type, ev.data),
+    });
+    sendEvent('done', result);
+    res.end();
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Investigation failed safely.';
+    sendEvent('error', { message });
+    res.end();
+  }
+});
+
+// Investigations & Reports
+apiRouter.get('/investigations', (_req: Request, res: Response) => {
+  const db = getDb();
+  const rows = db
+    .prepare(
+      'SELECT id, ticket_id, user_request, language, report_json, status, execution_ms, created_at FROM investigations ORDER BY created_at DESC LIMIT 50'
+    )
+    .all() as Array<{ report_json: string }>;
+  res.json({ investigations: rows.map((r) => JSON.parse(r.report_json)) });
+});
+
+// Backend-Enforced Approval Center + Controlled Remediation Execution
+apiRouter.get('/approvals', (_req: Request, res: Response) => {
+  const db = getDb();
+  const rows = db.prepare('SELECT * FROM approvals ORDER BY created_at DESC').all() as Array<Record<string, unknown>>;
+  const outbox = db.prepare('SELECT * FROM outbox_emails ORDER BY sent_at DESC').all() as Array<Record<string, unknown>>;
+  res.json({
+    approvals: rows.map((r) => ({
+      id: r.id,
+      investigationId: r.investigation_id,
+      ticketId: r.ticket_id,
+      actionType: r.action_type,
+      targetSummary: r.target_summary,
+      proposedPayload: JSON.parse(String(r.proposed_payload_json || '{}')),
+      consequences: r.consequences,
+      status: r.status,
+      idempotencyKey: r.idempotency_key || '',
+      proposalHash: r.proposal_hash || '',
+      expiresAt: r.expires_at || '',
+      reviewerId: r.reviewer_id || null,
+      reviewerName: r.reviewer_name || null,
+      reviewerNote: r.reviewer_note,
+      postVerification: r.post_verification_json ? JSON.parse(String(r.post_verification_json)) : null,
+      createdAt: r.created_at,
+      decidedAt: r.decided_at,
+      executedAt: r.executed_at || null,
+    })),
+    outbox: outbox.map((o) => ({
+      id: o.id,
+      approvalId: o.approval_id,
+      ticketId: o.ticket_id,
+      toEmail: o.to_email,
+      subject: o.subject,
+      body: o.body,
+      language: o.language,
+      sentAt: o.sent_at,
+    })),
+  });
+});
+
+apiRouter.post('/approvals/:id/approve', requireReviewerAuth, (req: AuthenticatedRequest, res: Response) => {
+  const { id } = req.params;
+  const reviewer = req.reviewer!;
+  const { reviewerNote, editedBody, expectedProposalHash } = (req.body || {}) as {
+    reviewerNote?: string;
+    editedBody?: string;
+    expectedProposalHash?: string;
+  };
+  const db = getDb();
+  const row = db.prepare('SELECT * FROM approvals WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+  if (!row) {
+    res.status(404).json({ error: 'Approval request not found.' });
+    return;
+  }
+  const now = new Date().toISOString();
+
+  // Check expiration
+  if (row.expires_at && String(row.expires_at) <= now && row.status === 'pending') {
+    db.prepare(`UPDATE approvals SET status = 'expired' WHERE id = ?`).run(id);
+    logAudit(reviewer.email, 'approval_expired_rejected', id, { expiresAt: row.expires_at });
+    res.status(410).json({ error: `Approval ${id} expired at ${row.expires_at}. Re-run investigation to generate a fresh dry-run.` });
+    return;
+  }
+
+  // Enforce idempotency / single-execution guard
+  if (row.status !== 'pending') {
+    res.status(409).json({ error: `Duplicate action blocked (idempotency): approval ${id} is already '${row.status}'.` });
+    return;
+  }
+
+  const payload = JSON.parse(String(row.proposed_payload_json || '{}')) as {
+    recipientEmail: string;
+    emailSubject: string;
+    emailBody: string;
+    newTicketStatus: 'resolved' | 'escalated';
+    language: string;
+    remediationPlan?: RemediationPlan;
+    dryRunReport?: RemediationDryRunReport;
+  };
+
+  // Verify proposal integrity: approval is bound to exact actionType, ticketId, and remediation patch
+  const computedHash = computeProposalHash({
+    investigationId: String(row.investigation_id),
+    ticketId: String(row.ticket_id),
+    actionType: String(row.action_type),
+    newTicketStatus: payload.newTicketStatus,
+    remediationPlan: payload.remediationPlan || null,
+  });
+  const storedHash = String(row.proposal_hash || '');
+  if ((storedHash && storedHash !== computedHash) || (expectedProposalHash && expectedProposalHash !== computedHash)) {
+    logAudit(reviewer.email, 'approval_proposal_hash_mismatch', id, {
+      storedHash,
+      computedHash,
+      expectedProposalHash: expectedProposalHash || null,
+    });
+    res.status(409).json({
+      error: 'Proposal integrity check failed: approval does not match the exact remediation proposal hash.',
+    });
+    return;
+  }
+
+  if (
+    row.action_type === 'apply_lab_remediation' &&
+    (!payload.remediationPlan || payload.remediationPlan.patch.actionType === 'escalate_only')
+  ) {
+    res.status(400).json({ error: 'Invalid remediation proposal: missing executable patch.' });
+    return;
+  }
+  if (
+    row.action_type !== 'apply_lab_remediation' &&
+    payload.remediationPlan &&
+    payload.remediationPlan.patch.actionType !== 'escalate_only'
+  ) {
+    res.status(409).json({ error: 'Approval scope mismatch: non-remediation approval cannot mutate lab services.' });
+    return;
+  }
+
+  const finalBody = editedBody && editedBody.trim() ? editedBody.trim().slice(0, 8000) : payload.emailBody;
+  const cleanNote = String(reviewerNote || `Approved by ${reviewer.name}`).slice(0, 500);
+
+  // Step 1: Transition atomically from pending -> executing to prevent concurrent replays
+  const claimRes = db
+    .prepare(
+      `UPDATE approvals SET status = 'executing', reviewer_id = ?, reviewer_name = ?, reviewer_note = ?, decided_at = ? WHERE id = ? AND status = 'pending'`
+    )
+    .run(reviewer.id, reviewer.name, cleanNote, now, id);
+  if (claimRes.changes === 0) {
+    res.status(409).json({ error: `Concurrent execution blocked (idempotency): approval ${id} is no longer pending.` });
+    return;
+  }
+
+  try {
+    // Step 2: Execute real Incident Lab remediation ONLY when actionType === 'apply_lab_remediation'
+    let postVerification: PostRemediationVerification | null = null;
+    let finalTicketStatus = payload.newTicketStatus;
+    let finalApprovalStatus: 'verified' | 'failed' | 'executed' = 'executed';
+
+    if (row.action_type === 'apply_lab_remediation' && payload.remediationPlan) {
+      const remRes = executeApprovedRemediationInLab(payload.remediationPlan, reviewer.email);
+      postVerification = {
+        verifiedAt: new Date().toISOString(),
+        executedBy: reviewer.email,
+        snapshotId: remRes.snapshotId,
+        beforeProbe: remRes.beforeProbe,
+        afterProbe: remRes.afterProbe,
+        afterDbState: remRes.afterDbState,
+        resolved: remRes.ok && remRes.resolved,
+        summary: remRes.summary,
+      };
+      if (!remRes.ok || !remRes.resolved) {
+        finalTicketStatus = 'escalated';
+        finalApprovalStatus = 'failed';
+      } else {
+        finalTicketStatus = 'resolved';
+        finalApprovalStatus = 'verified';
+      }
+    }
+
+    db.exec('BEGIN IMMEDIATE TRANSACTION');
+    try {
+      const mutation = updateTicketStatusWithApproval(String(row.ticket_id), finalTicketStatus, id, reviewer);
+      if (!mutation.updated) {
+        db.exec('ROLLBACK');
+        db.prepare(`UPDATE approvals SET status = 'failed', post_verification_json = ? WHERE id = ?`).run(
+          postVerification ? JSON.stringify(postVerification) : null,
+          id
+        );
+        res.status(403).json({ error: mutation.error });
+        return;
+      }
+
+      const outboxId = `OUT-${Date.now()}`;
+      db.prepare(
+        `INSERT INTO outbox_emails (id, approval_id, ticket_id, to_email, subject, body, language, sent_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        outboxId,
+        id,
+        String(row.ticket_id),
+        payload.recipientEmail || 'oncall-sre@incidentproof.local',
+        payload.emailSubject || `Incident Update [${row.ticket_id}]`,
+        postVerification ? `${finalBody}\n\n[Post-Remediation Verification]\n${postVerification.summary}` : finalBody,
+        payload.language || 'en',
+        now
+      );
+
+      const execAt = new Date().toISOString();
+      db.prepare(`UPDATE approvals SET status = ?, executed_at = ?, post_verification_json = ? WHERE id = ?`).run(
+        finalApprovalStatus,
+        execAt,
+        postVerification ? JSON.stringify(postVerification) : null,
+        id
+      );
+
+      const invRow = db.prepare('SELECT report_json FROM investigations WHERE id = ?').get(String(row.investigation_id)) as
+        | { report_json: string }
+        | undefined;
+      if (invRow) {
+        const invReport = JSON.parse(invRow.report_json) as InvestigationReport;
+        if (postVerification) {
+          invReport.postVerification = postVerification;
+          invReport.lifecycleState = postVerification.resolved ? 'completed' : 'failed_safely';
+        } else {
+          invReport.lifecycleState = 'completed';
+        }
+        db.prepare('UPDATE investigations SET report_json = ? WHERE id = ?').run(
+          JSON.stringify(invReport),
+          String(row.investigation_id)
+        );
+      }
+
+      // Only promote findings to trusted verified memory when remediation actually passed verification (or non-lab action succeeded)
+      if (finalApprovalStatus === 'verified' || (finalApprovalStatus === 'executed' && finalTicketStatus === 'resolved')) {
+        db.prepare(
+          `UPDATE memory_store SET verified_by_human = 1, memory_type = 'resolved_pattern' WHERE ticket_id = ?`
+        ).run(String(row.ticket_id));
+      }
+
+      db.exec('COMMIT');
+
+      logAudit(
+        reviewer.email,
+        finalApprovalStatus === 'failed' ? 'remediation_failed_post_check' : 'approval_granted_and_executed',
+        id,
+        {
+          ticketId: row.ticket_id,
+          outboxId,
+          finalApprovalStatus,
+          newTicketStatus: finalTicketStatus,
+          remediationResolved: postVerification?.resolved ?? null,
+          snapshotId: postVerification?.snapshotId ?? null,
+          reviewerId: reviewer.id,
+          reviewerName: reviewer.name,
+        }
+      );
+
+      if (finalApprovalStatus === 'failed') {
+        res.status(422).json({
+          ok: false,
+          error: postVerification?.summary || 'Remediation failed post-change verification.',
+          approvalId: id,
+          status: finalApprovalStatus,
+          outboxId,
+          newTicketStatus: finalTicketStatus,
+          postVerification,
+          reviewer,
+        });
+        return;
+      }
+
+      res.json({
+        ok: true,
+        approvalId: id,
+        status: finalApprovalStatus,
+        outboxId,
+        newTicketStatus: finalTicketStatus,
+        postVerification,
+        reviewer,
+      });
+    } catch (txErr) {
+      db.exec('ROLLBACK');
+      throw txErr;
+    }
+  } catch (err) {
+    db.prepare(`UPDATE approvals SET status = 'failed' WHERE id = ? AND status = 'executing'`).run(id);
+    logAudit(reviewer.email, 'approval_execution_error', id, {
+      error: err instanceof Error ? err.message : String(err),
+    });
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to execute approved action cleanly.' });
+  }
+});
+
+apiRouter.post('/approvals/:id/reject', requireReviewerAuth, (req: AuthenticatedRequest, res: Response) => {
+  const { id } = req.params;
+  const reviewer = req.reviewer!;
+  const { reviewerNote } = (req.body || {}) as { reviewerNote?: string };
+  const db = getDb();
+  const row = db.prepare('SELECT * FROM approvals WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+  if (!row) {
+    res.status(404).json({ error: 'Approval request not found.' });
+    return;
+  }
+  if (row.status !== 'pending') {
+    res.status(409).json({ error: `Approval ${id} is already '${row.status}'.` });
+    return;
+  }
+  const now = new Date().toISOString();
+  const cleanNote = String(reviewerNote || `Rejected by ${reviewer.name}`).slice(0, 500);
+  db.prepare(
+    `UPDATE approvals SET status = 'rejected', reviewer_id = ?, reviewer_name = ?, reviewer_note = ?, decided_at = ? WHERE id = ?`
+  ).run(reviewer.id, reviewer.name, cleanNote, now, id);
+  db.prepare(`UPDATE tickets SET status = 'open', updated_at = ? WHERE id = ?`).run(now, String(row.ticket_id));
+  logAudit(reviewer.email, 'approval_rejected', id, {
+    ticketId: row.ticket_id,
+    reviewerNote: cleanNote,
+    reviewerId: reviewer.id,
+    reviewerName: reviewer.name,
+  });
+  res.json({ ok: true, approvalId: id, status: 'rejected', reviewer });
+});
+
+// Knowledge Base & SRE Runbooks Search, Read & Indexed Stats
+apiRouter.get('/kb', (req: Request, res: Response) => {
+  const db = getDb();
+  const q = String(req.query.q || '').trim();
+  const company = String(req.query.company || '').trim();
+  const area = String(req.query.area || '').trim();
+
+  const stats = db
+    .prepare(
+      `SELECT company, COUNT(DISTINCT path) as docs, COUNT(*) as chunks
+       FROM kb_chunks GROUP BY company ORDER BY CASE WHEN company = 'PlatformSRE' THEN 0 ELSE 1 END, company`
+    )
+    .all() as Array<{ company: string; docs: number; chunks: number }>;
+
+  let hits = [];
+  let analysis = undefined;
+  if (q) {
+    const searchRes = hybridSearchWithAnalysis(q, {
+      filters: {
+        company: company && company !== 'all' ? company : undefined,
+        productArea: area && area !== 'all' ? area : undefined,
+      },
+      topK: 12,
+      deduplicateByPath: true,
+    });
+    hits = searchRes.hits;
+    analysis = searchRes.analysis;
+  } else {
+    let sql = 'SELECT DISTINCT path, company, product_area, title, source_url, last_updated FROM kb_chunks WHERE 1=1';
+    const params: string[] = [];
+    if (company && company !== 'all') {
+      sql += ' AND company = ?';
+      params.push(company);
+    }
+    if (area && area !== 'all') {
+      sql += ' AND product_area = ?';
+      params.push(area);
+    }
+    sql += " ORDER BY CASE WHEN company = 'PlatformSRE' THEN 0 ELSE 1 END, company, title LIMIT 40";
+    const rows = db.prepare(sql).all(...params) as Array<Record<string, unknown>>;
+    hits = rows.map((r) => ({
+      chunkId: `${r.path}#0`,
+      path: String(r.path),
+      company: String(r.company),
+      productArea: String(r.product_area),
+      title: String(r.title),
+      sectionTitle: String(r.title),
+      breadcrumbs: [],
+      sourceUrl: String(r.source_url || ''),
+      snippet: '',
+      score: 1,
+      charStart: 0,
+      charEnd: 0,
+    }));
+  }
+
+  const invRows = db.prepare('SELECT ticket_id, decision_json FROM investigations').all() as Array<{
+    ticket_id: string;
+    decision_json: string;
+  }>;
+  const pathToTickets: Record<string, string[]> = {};
+  for (const inv of invRows) {
+    const d = JSON.parse(inv.decision_json || '{}') as { citedPaths?: string[] };
+    for (const p of d.citedPaths || []) {
+      if (!pathToTickets[p]) pathToTickets[p] = [];
+      if (!pathToTickets[p].includes(inv.ticket_id)) pathToTickets[p].push(inv.ticket_id);
+    }
+  }
+
+  res.json({ stats, hits, analysis, pathToTickets });
+});
+
+apiRouter.get('/kb/read', (req: Request, res: Response) => {
+  const docPath = String(req.query.path || '');
+  const result = readKbDoc(docPath, 16000);
+  if (result.error) {
+    res.status(404).json({ error: result.error });
+    return;
+  }
+  res.json(result);
+});
+
+// Session Memory & Preferences
+apiRouter.get('/memory', (_req: Request, res: Response) => {
+  const db = getDb();
+  const entries = db.prepare('SELECT * FROM memory_store ORDER BY created_at DESC LIMIT 60').all() as Array<Record<string, unknown>>;
+  const prefsRows = db.prepare('SELECT key, value FROM user_preferences').all() as Array<{ key: string; value: string }>;
+  const preferences: Record<string, string> = {};
+  for (const p of prefsRows) preferences[p.key] = p.value;
+
+  res.json({
+    entries: entries.map((e) => ({
+      id: e.id,
+      memoryType: e.memory_type,
+      ticketId: e.ticket_id,
+      company: e.company,
+      productArea: e.product_area,
+      patternSummary: e.pattern_summary,
+      resolutionSummary: e.resolution_summary,
+      confidence: e.confidence,
+      verifiedByHuman: e.verified_by_human === 1,
+      createdAt: e.created_at,
+    })),
+    preferences,
+  });
+});
+
+apiRouter.post('/memory/preferences', requireReviewerAuth, (req: AuthenticatedRequest, res: Response) => {
+  const reviewer = req.reviewer!;
+  const { manualBaselineMinutes, preferredLanguage, responseTone } = (req.body || {}) as {
+    manualBaselineMinutes?: number;
+    preferredLanguage?: SupportedLanguage;
+    responseTone?: string;
+  };
+  const db = getDb();
+  const upsert = db.prepare('INSERT OR REPLACE INTO user_preferences (key, value) VALUES (?, ?)');
+  if (manualBaselineMinutes && Number.isFinite(manualBaselineMinutes) && manualBaselineMinutes > 0) {
+    upsert.run('manual_baseline_minutes', String(Math.min(180, Math.max(1, Math.round(manualBaselineMinutes)))));
+  }
+  if (preferredLanguage && ['en', 'kn'].includes(preferredLanguage)) {
+    upsert.run('preferred_language', preferredLanguage);
+  }
+  if (responseTone && typeof responseTone === 'string') {
+    upsert.run('response_tone', responseTone.slice(0, 60));
+  }
+  logAudit(reviewer.email, 'preferences_updated', 'user_preferences', {
+    manualBaselineMinutes,
+    preferredLanguage,
+    responseTone,
+  });
+  res.json({ ok: true });
+});
+
+apiRouter.delete('/memory', requireReviewerAuth, (req: AuthenticatedRequest, res: Response) => {
+  const reviewer = req.reviewer!;
+  const db = getDb();
+  db.exec('DELETE FROM memory_store;');
+  logAudit(reviewer.email, 'memory_cleared', 'memory_store', { reviewerId: reviewer.id });
+  res.json({ ok: true });
+});
+
+// Evaluation Center
+apiRouter.get('/evaluations', (_req: Request, res: Response) => {
+  const db = getDb();
+  const baselineRow = db.prepare("SELECT value FROM user_preferences WHERE key = 'manual_baseline_minutes'").get() as
+    | { value: string }
+    | undefined;
+  const baselineMinutes = Number(baselineRow?.value || 28);
+  const rows = db.prepare('SELECT * FROM evaluation_runs ORDER BY run_at DESC LIMIT 10').all() as Array<Record<string, unknown>>;
+  res.json({
+    runs: rows.map((r) => {
+      const metrics = JSON.parse(String(r.metrics_json || '{}'));
+      const cases = JSON.parse(String(r.cases_json || '[]')) as Array<{ durationMs?: number }>;
+      const avgDurationMs =
+        cases.length > 0 ? Math.round(cases.reduce((s, c) => s + Number(c.durationMs || 0), 0) / cases.length) : 0;
+      return {
+        id: r.id,
+        runAt: r.run_at,
+        totalCases: r.total_cases,
+        manualBaselineMinutes: baselineMinutes,
+        avgDurationMs,
+        disclaimer:
+          `Synthetic benchmark executed live against the controlled SQLite+Express Incident Lab and Gemini API. The ${baselineMinutes}-minute manual SRE baseline is an illustrative configurable reference, not a production SLA measurement.`,
+        metrics,
+        cases,
+      };
+    }),
+  });
+});
+
+apiRouter.post('/evaluations/run', async (req: Request, res: Response) => {
+  if (!checkCsrfOrigin(req)) {
+    res.status(403).json({ error: 'CSRF validation failed.' });
+    return;
+  }
+  const { limit } = (req.body || {}) as { limit?: number };
+  const cleanLimit = typeof limit === 'number' && Number.isFinite(limit) ? Math.max(1, Math.min(20, Math.floor(limit))) : undefined;
+  try {
+    const result = await runEvaluationSuite(cleanLimit);
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Evaluation run failed.' });
+  }
+});

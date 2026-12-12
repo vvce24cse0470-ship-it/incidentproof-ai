@@ -1,0 +1,8 @@
+{
+  "name": "IncidentProof AI",
+  "description": "Autonomous Root-Cause Investigation and Safe Remediation Agent with Evidence Graph, Sandbox Dry-Run, and Authenticated Human Approval Gate.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
