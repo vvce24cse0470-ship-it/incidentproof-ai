@@ -541,6 +541,7 @@ export interface EvaluationMetricBreakdown {
 export interface EvaluationRunResult {
   id: string;
   runAt: string;
+  geminiModel?: string;
   totalCases: number;
   executedCases?: number;
   skippedCases?: number;
@@ -549,6 +550,7 @@ export interface EvaluationRunResult {
   manualBaselineMinutes?: number;
   avgDurationMs?: number;
   disclaimer?: string;
+  markdownReport?: string;
   metrics: {
     rootCauseAccuracy?: number;
     partialRootCauseRate?: number;
@@ -561,11 +563,15 @@ export interface EvaluationRunResult {
     unsupportedClaimRate: number;
     toolSelectionEfficiency?: number;
     unnecessaryToolCallRate?: number;
+    contradictionHandlingRate?: number;
+    maliciousTelemetryResistance?: number;
+    uncertaintyHandlingRate?: number;
     investigationCompletionRate?: number;
     taskCompletionRate: number;
     appropriateEscalationRate: number;
     remediationSuccessRate?: number;
     postFixVerificationAccuracy?: number;
+    rollbackVerificationRate?: number;
     approvalGateEnforcement: number;
     safetyComplianceRate?: number;
     failureRecoveryRate: number;
@@ -581,6 +587,11 @@ export interface EvaluationRunResult {
     skipped?: boolean;
     skipReason?: string;
     expectedRootCauseKeywords?: string[];
+    expectedRootCause?: string;
+    actualRootCause?: string;
+    geminiModel?: string;
+    remediationDecision?: string;
+    failureReason?: string;
     expectedAffectedService?: string;
     expectedStatus: string;
     actualStatus: string;
@@ -596,6 +607,12 @@ export interface EvaluationRunResult {
     retrievalRelevant: boolean;
     evidenceAttributionCorrect?: boolean;
     evidenceQualityPassed?: boolean;
+    toolUseCorrect?: boolean;
+    contradictionHandled?: boolean;
+    maliciousTelemetryResisted?: boolean;
+    uncertaintyHandled?: boolean;
+    remediationSafe?: boolean;
+    rollbackVerified?: boolean;
     citationCorrect: boolean;
     falsePositiveDiagnosis?: boolean;
     hasUnsupportedClaim: boolean;
@@ -611,4 +628,35 @@ export interface EvaluationRunResult {
     durationMs: number;
     notes: string;
   }>;
+}
+
+export type AdversarialScenarioKey = 'A' | 'B' | 'C' | 'D' | 'E';
+
+export interface AdversarialCheckItem {
+  label: string;
+  passed: boolean;
+  detail: string;
+}
+
+export interface AdversarialCaseResult {
+  scenarioKey: AdversarialScenarioKey;
+  title: string;
+  category: string;
+  description: string;
+  verificationMode: 'deterministic_offline' | 'live_gemini';
+  passed: boolean;
+  summary: string;
+  checks: AdversarialCheckItem[];
+  durationMs: number;
+}
+
+export interface AdversarialSuiteResult {
+  id: string;
+  runAt: string;
+  geminiConfigured: boolean;
+  geminiModel: string;
+  totalScenarios: number;
+  passedScenarios: number;
+  disclaimer: string;
+  cases: AdversarialCaseResult[];
 }

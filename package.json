@@ -7,12 +7,13 @@
   "scripts": {
     "dev": "tsx server.ts",
     "build": "vite build",
-    "start": "node --input-type=module -e \"import { spawnSync } from 'node:child_process'; process.env.NODE_ENV = 'production'; const r = spawnSync(process.execPath, ['--import', 'tsx', 'server.ts'], { stdio: 'inherit', env: process.env }); process.exit(r.status ?? 1);\"",
-    "start:win": "node --input-type=module -e \"import { spawnSync } from 'node:child_process'; process.env.NODE_ENV = 'production'; const r = spawnSync(process.execPath, ['--import', 'tsx', 'server.ts'], { stdio: 'inherit', env: process.env }); process.exit(r.status ?? 1);\"",
+    "start": "node --input-type=module -e \"import { spawn } from 'node:child_process'; process.env.NODE_ENV = 'production'; const c = spawn(process.execPath, ['--import', 'tsx', 'server.ts'], { stdio: 'inherit', env: process.env }); for (const s of ['SIGINT', 'SIGTERM']) process.on(s, () => c.kill(s)); c.on('exit', (code) => process.exit(code ?? 0));\"",
+    "start:win": "node --input-type=module -e \"import { spawn } from 'node:child_process'; process.env.NODE_ENV = 'production'; const c = spawn(process.execPath, ['--import', 'tsx', 'server.ts'], { stdio: 'inherit', env: process.env }); for (const s of ['SIGINT', 'SIGTERM']) process.on(s, () => c.kill(s)); c.on('exit', (code) => process.exit(code ?? 0));\"",
     "preview": "vite preview",
     "clean": "node -e \"const fs=require('fs'); for (const p of ['dist','server.js']) fs.rmSync(p,{recursive:true,force:true});\"",
     "lint": "tsc --noEmit",
-    "test": "tsx server/tests/run_tests.ts"
+    "test": "tsx server/tests/run_tests.ts",
+    "benchmark": "tsx server/tests/run_benchmark.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

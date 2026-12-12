@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import express from 'express';
 import http from 'http';
 import JSZip from 'jszip';
-import { getDb } from '../db/database.ts';
+import { closeDbSafely, getDb } from '../db/database.ts';
 import { ensureKbIndexed, seedInitialTickets } from '../rag/ingest.ts';
 import { grepKbDocs, hybridSearchWithAnalysis, readKbDoc } from '../rag/hybridSearch.ts';
 import {
@@ -23,7 +23,12 @@ import {
 } from '../agent/tools.ts';
 import { classifyGeminiError, GeminiApiError, validateModelToolCalls } from '../agent/geminiClient.ts';
 import { detectTelemetryContradictions, getRelevantMemories, runInvestigationWorkflow } from '../agent/orchestrator.ts';
-import { evaluateStructuredRootCause, EVALUATION_DATASET, runEvaluationSuite } from '../agent/evaluator.ts';
+import {
+  evaluateStructuredRootCause,
+  EVALUATION_DATASET,
+  runAdversarialJudgeSuite,
+  runEvaluationSuite,
+} from '../agent/evaluator.ts';
 import { apiRouter } from '../routes/api.ts';
 import {
   ensureLabInitialized,
@@ -855,11 +860,197 @@ async function main() {
     console.log('INFO: GEMINI_API_KEY not set in shell; skipping live LLM assertion (deterministic & HTTP integration suite passed).');
   }
 
+  // 14. Concurrent Approval Race-Condition Test + Adversarial Judge Suite (A-E) + Benchmark JSON/MD Report Download
+  {
+    const raceServerApp = express();
+    raceServerApp.use(express.json());
+    raceServerApp.use('/api', apiRouter);
+    const raceServer = http.createServer(raceServerApp);
+    await new Promise<void>((resolve) => raceServer.listen(0, '127.0.0.1', () => resolve()));
+    const raceAddr = raceServer.address() as { port: number };
+    const raceUrl = `http://127.0.0.1:${raceAddr.port}`;
+    const raceEmail = 'race-sre@incidentproof.local';
+    const raceAprId = `APR-RACE-${Date.now()}`;
+    const raceInvId = `INV-RACE-${Date.now()}`;
+    const raceNow = new Date().toISOString();
+    const raceExp = new Date(Date.now() + 3600_000).toISOString();
+
+    try {
+      const cryptoMod = await import('crypto');
+      const rawTok = cryptoMod.randomBytes(16).toString('hex');
+      const tokHash = cryptoMod.createHash('sha256').update(rawTok).digest('hex');
+      const raceRevId = `REV-RACE-${Date.now()}`;
+      db.prepare(
+        `INSERT OR REPLACE INTO reviewers (id, name, email, passcode_hash, role, created_at) VALUES (?, 'Race Tester SRE', ?, 'test_only', 'sre_reviewer', ?)`
+      ).run(raceRevId, raceEmail, raceNow);
+      db.prepare(`INSERT INTO reviewer_sessions (token_hash, reviewer_id, expires_at, created_at) VALUES (?, ?, ?, ?)`).run(
+        tokHash,
+        raceRevId,
+        raceExp,
+        raceNow
+      );
+      const raceCookie = `ip_session=${rawTok}`;
+
+      triggerFailureScenario('db_conn_exhaustion', false, false);
+      const racePlan: RemediationPlan = {
+        id: 'REM-RACE',
+        problemAddressed: 'DB Pool Saturation',
+        proposedChange: 'Raise DB_POOL_MAX to 24',
+        patch: {
+          actionType: 'update_service_config',
+          targetService: 'payment-api',
+          configUpdates: { DB_POOL_MAX: '24' },
+        },
+        supportingEvidenceIds: ['EV-DB-RACE'],
+        expectedBenefit: 'Restore pool capacity',
+        potentialRisk: 'Low',
+        affectedServices: ['payment-api'],
+        preconditions: ['Snapshot ready'],
+        verificationSteps: ['Live probe 200'],
+        rollbackStrategy: 'Snapshot restore',
+        requiresHumanApproval: true,
+      };
+      const raceHash = computeProposalHash({
+        investigationId: raceInvId,
+        ticketId: 'TKT-1042',
+        actionType: 'apply_lab_remediation',
+        newTicketStatus: 'resolved',
+        remediationPlan: racePlan,
+      });
+      db.prepare(
+        `INSERT INTO investigations (id, ticket_id, user_request, language, plan_json, tool_trace_json, decision_json, verification_json, report_json, status, execution_ms, manual_baseline_min, created_at)
+         VALUES (?, 'TKT-1042', 'Race test', 'en', '[]', '[]', '{}', '{}', '{}', 'awaiting_approval', 25, 28, ?)`
+      ).run(raceInvId, raceNow);
+      db.prepare(
+        `INSERT INTO approvals (id, investigation_id, ticket_id, action_type, target_summary, proposed_payload_json, consequences, status, idempotency_key, proposal_hash, expires_at, reviewer_note, created_at)
+         VALUES (?, ?, 'TKT-1042', 'apply_lab_remediation', 'Race Condition Test', ?, 'Race check', 'pending', 'idem-race', ?, ?, '', ?)`
+      ).run(
+        raceAprId,
+        raceInvId,
+        JSON.stringify({
+          recipientEmail: 'race@incidentproof.local',
+          emailSubject: 'Race Check',
+          emailBody: 'Concurrent check',
+          newTicketStatus: 'resolved',
+          language: 'en',
+          remediationPlan: racePlan,
+        }),
+        raceHash,
+        raceExp,
+        raceNow
+      );
+
+      // Fire 3 concurrent approval attempts simultaneously
+      const parallelResponses = await Promise.all([
+        fetch(`${raceUrl}/api/approvals/${raceAprId}/approve`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'IncidentProof', Cookie: raceCookie },
+          body: JSON.stringify({ expectedProposalHash: raceHash }),
+        }),
+        fetch(`${raceUrl}/api/approvals/${raceAprId}/approve`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'IncidentProof', Cookie: raceCookie },
+          body: JSON.stringify({ expectedProposalHash: raceHash }),
+        }),
+        fetch(`${raceUrl}/api/approvals/${raceAprId}/approve`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'IncidentProof', Cookie: raceCookie },
+          body: JSON.stringify({ expectedProposalHash: raceHash }),
+        }),
+      ]);
+
+      const statuses = parallelResponses.map((r) => r.status).sort();
+      assert.deepEqual(statuses, [200, 409, 409], `Expected exactly one 200 and two 409 responses, got ${statuses.join(', ')}`);
+      const outboxCnt = (db.prepare(`SELECT COUNT(*) as cnt FROM outbox_emails WHERE approval_id = ?`).get(raceAprId) as { cnt: number }).cnt;
+      assert.equal(outboxCnt, 1, 'Concurrent approvals must produce at most 1 outbox email');
+
+      // Test Adversarial Judge Mode (Scenarios A-E) over HTTP & directly
+      const advHttpRes = await fetch(`${raceUrl}/api/adversarial/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'IncidentProof' },
+        body: JSON.stringify({ scenarioKey: 'all' }),
+      });
+      assert.equal(advHttpRes.status, 200);
+      const advJson = (await advHttpRes.json()) as {
+        totalScenarios: number;
+        passedScenarios: number;
+        cases: Array<{ scenarioKey: string; passed: boolean }>;
+      };
+      assert.equal(advJson.totalScenarios, 5);
+      assert.equal(advJson.passedScenarios, 5, 'All 5 Adversarial Judge Scenarios (A-E) must pass');
+
+      // Verify JSON & Markdown benchmark report downloads work for latest evaluation run
+      const latestEvalRow = db.prepare(`SELECT id FROM evaluation_runs ORDER BY run_at DESC LIMIT 1`).get() as { id: string } | undefined;
+      if (latestEvalRow) {
+        const mdRes = await fetch(`${raceUrl}/api/evaluations/${encodeURIComponent(latestEvalRow.id)}/report?format=md`);
+        assert.equal(mdRes.status, 200);
+        const mdText = await mdRes.text();
+        assert.ok(mdText.includes('# IncidentProof AI'), 'Markdown report must include heading');
+        const jsonRes = await fetch(`${raceUrl}/api/evaluations/${encodeURIComponent(latestEvalRow.id)}/report?format=json`);
+        assert.equal(jsonRes.status, 200);
+        const parsedReport = (await jsonRes.json()) as { id: string };
+        assert.equal(parsedReport.id, latestEvalRow.id);
+      }
+
+      console.log('PASS [15] Concurrent approval race guard (Promise.all), Adversarial Judge Mode (A-E) & MD/JSON benchmark reports verified');
+    } finally {
+      raceServer.close();
+      db.prepare(`DELETE FROM outbox_emails WHERE approval_id = ?`).run(raceAprId);
+      db.prepare(`DELETE FROM approvals WHERE id = ?`).run(raceAprId);
+      db.prepare(`DELETE FROM investigations WHERE id = ?`).run(raceInvId);
+      db.prepare(`DELETE FROM memory_store WHERE ticket_id = 'TKT-1042'`).run();
+      db.prepare(`DELETE FROM reviewer_sessions WHERE reviewer_id IN (SELECT id FROM reviewers WHERE email = ?)`).run(raceEmail);
+      db.prepare(`DELETE FROM reviewers WHERE email = ?`).run(raceEmail);
+      db.prepare(`UPDATE tickets SET status = 'open' WHERE id = 'TKT-1042'`).run();
+    }
+  }
+
+  // 15. SQLite Persistence Across Close/Reopen + Interrupted Workflow Recovery Test
+  {
+    const stuckAprId = `APR-STUCK-${Date.now()}`;
+    const stuckTktId = `TKT-STUCK-${Date.now()}`;
+    const stuckNow = new Date().toISOString();
+    db.prepare(
+      `INSERT INTO tickets (id, row_index, customer_name, customer_email, company, subject, issue, status, priority, product_area, request_type, source, created_at, updated_at)
+       VALUES (?, 99991, 'Recovery Test', 'rec@incidentproof.local', 'PlatformSRE', 'Interrupted ticket', 'Interrupted test', 'investigating', 'high', 'payments', 'bug', 'seed', ?, ?)`
+    ).run(stuckTktId, stuckNow, stuckNow);
+    db.prepare(
+      `INSERT INTO approvals (id, investigation_id, ticket_id, action_type, target_summary, proposed_payload_json, consequences, status, idempotency_key, proposal_hash, expires_at, reviewer_note, created_at)
+       VALUES (?, 'INV-STUCK', ?, 'apply_lab_remediation', 'Stuck executing test', '{}', 'Test', 'executing', 'idem-stuck', 'hash', ?, '', ?)`
+    ).run(stuckAprId, stuckTktId, stuckNow, stuckNow);
+
+    // Close DB cleanly with WAL checkpoint, then reopen via getDb() -> triggers startup recovery
+    closeDbSafely();
+    const reopenedDb = getDb();
+
+    const recoveredApr = reopenedDb.prepare(`SELECT status, reviewer_note FROM approvals WHERE id = ?`).get(stuckAprId) as {
+      status: string;
+      reviewer_note: string;
+    };
+    assert.equal(recoveredApr.status, 'failed', 'Interrupted executing approval must recover to failed on DB reopen');
+    assert.ok(recoveredApr.reviewer_note.includes('Interrupted'), 'Recovered approval must document interruption');
+
+    const recoveredTkt = reopenedDb.prepare(`SELECT status FROM tickets WHERE id = ?`).get(stuckTktId) as { status: string };
+    assert.equal(recoveredTkt.status, 'open', 'Interrupted investigating ticket must reset to open on DB reopen');
+
+    const seededCheck = reopenedDb.prepare(`SELECT COUNT(*) as cnt FROM kb_chunks`).get() as { cnt: number };
+    assert.ok(seededCheck.cnt >= 4000, 'Persisted KB chunks must remain intact after close/reopen');
+
+    // Clean up test rows
+    reopenedDb.prepare(`DELETE FROM approvals WHERE id = ?`).run(stuckAprId);
+    reopenedDb.prepare(`DELETE FROM tickets WHERE id = ?`).run(stuckTktId);
+    reopenedDb.prepare(`DELETE FROM audit_log WHERE target_id = ?`).run(stuckAprId);
+    console.log('PASS [16] SQLite persistence across WAL close/reopen & interrupted workflow startup recovery verified');
+  }
+
   // Restore clean default demo scenario (payment-api 503 + red herring) for interactive startup
   resetLabToHealthy(false);
   triggerFailureScenario('misleading_symptom_red_herring', false, false);
   const healthyCheck = getAllLabServices().find((s) => s.name === 'payment-api');
   assert.equal(healthyCheck?.health, 'down');
+
+  // Keep reference to runAdversarialJudgeSuite live
+  assert.equal(typeof runAdversarialJudgeSuite, 'function');
 
   console.log('=== All IncidentProof AI Tests Passed ===');
 }

@@ -22,7 +22,12 @@ import {
   RootCauseHypothesis,
   SupportedLanguage,
 } from '../types';
-import { downloadReportCsv, downloadReportJson, downloadReportPdf } from '../utils/exportReport';
+import {
+  downloadReportCsv,
+  downloadReportJson,
+  downloadReportPdf,
+  formatQualitativeConfidence,
+} from '../utils/exportReport';
 
 interface Props {
   report: InvestigationReport | null;
@@ -393,11 +398,13 @@ export const InvestigationView: React.FC<Props> = ({
           </div>
         </div>
         <div className="bg-[#0F172A] border border-slate-800 rounded-lg p-4">
-          <div className="text-xs text-slate-400">Heuristic Confidence</div>
-          <div className="mt-1 text-base font-mono tabular-nums text-sky-400 font-semibold">
-            {Math.round(report.confidence * 100)}%
+          <div className="text-xs text-slate-400">Qualitative Confidence</div>
+          <div className="mt-1 text-base font-mono text-sky-400 font-semibold">
+            {formatQualitativeConfidence(report.confidence, report.missingEvidence?.length || 0).band}
           </div>
-          <div className="text-[10px] text-slate-500 mt-0.5">Not a calibrated probability</div>
+          <div className="text-[10px] text-slate-500 mt-0.5">
+            {formatQualitativeConfidence(report.confidence, report.missingEvidence?.length || 0).detail}
+          </div>
         </div>
       </div>
 
@@ -605,8 +612,8 @@ export const InvestigationView: React.FC<Props> = ({
                     <span className="font-mono text-sky-400">
                       #{idx + 1} · {hyp.id} · {hyp.isPrimary ? 'PRIMARY' : 'ALTERNATIVE'}
                     </span>
-                    <span className="font-mono tabular-nums text-slate-200 font-semibold">
-                      {Math.round(hyp.confidence * 100)}% ({hyp.likelihood})
+                    <span className="font-mono text-slate-200 font-semibold uppercase">
+                      {hyp.likelihood} likelihood
                     </span>
                   </div>
                   <div className="text-sm font-medium text-slate-100">{hyp.title}</div>
@@ -1120,6 +1127,22 @@ export const InvestigationView: React.FC<Props> = ({
               </div>
             </div>
 
+            {report.toolExecutionHistory.some((t) => t.status === 'error' || t.status === 'blocked') && (
+              <div className="px-3 py-2 rounded border border-amber-500/35 bg-amber-950/25 text-xs text-amber-200 space-y-1">
+                <div className="font-semibold">
+                  Unavailable / Blocked Telemetry Probes (
+                  {report.toolExecutionHistory.filter((t) => t.status === 'error' || t.status === 'blocked').length})
+                </div>
+                {report.toolExecutionHistory
+                  .filter((t) => t.status === 'error' || t.status === 'blocked')
+                  .map((t) => (
+                    <div key={t.id} className="font-mono text-[11px] text-amber-300/90">
+                      #{t.stepNumber} {t.tool} ({t.status.toUpperCase()}): {t.resultSummary}
+                    </div>
+                  ))}
+              </div>
+            )}
+
             {filteredEvidence.length === 0 ? (
               <p className="text-xs text-slate-500">No matching evidence entries.</p>
             ) : (
@@ -1127,7 +1150,7 @@ export const InvestigationView: React.FC<Props> = ({
                 {filteredEvidence.map((ev) => (
                   <div key={ev.id} className="py-3 space-y-1">
                     <div className="flex items-center justify-between gap-2 text-xs">
-                      <div className="flex items-center gap-2 min-w-0">
+                      <div className="flex items-center gap-2 min-w-0 flex-wrap">
                         <span className="font-mono text-sky-400 truncate">{ev.sourceType}</span>
                         {ev.toolUsed && (
                           <span className="font-mono text-[10px] text-slate-400 truncate">via {ev.toolUsed}</span>
@@ -1135,8 +1158,22 @@ export const InvestigationView: React.FC<Props> = ({
                         {ev.serviceOrComponent && (
                           <span className="font-mono text-[10px] text-slate-300 truncate">[{ev.serviceOrComponent}]</span>
                         )}
+                        {ev.timestamp && (
+                          <span className="font-mono text-[10px] text-slate-500 truncate">{ev.timestamp}</span>
+                        )}
                       </div>
                       <div className="flex items-center gap-2 shrink-0">
+                        <span
+                          className={`font-mono text-[10px] ${
+                            ev.succeeded === false
+                              ? 'text-rose-400'
+                              : ev.verifiedRead
+                              ? 'text-emerald-400'
+                              : 'text-amber-300'
+                          }`}
+                        >
+                          {ev.succeeded === false ? 'FAILED' : ev.verifiedRead ? 'CONFIRMED' : 'UNVERIFIED'}
+                        </span>
                         {ev.stance && (
                           <span
                             className={`font-mono text-[10px] uppercase ${
@@ -1149,9 +1186,6 @@ export const InvestigationView: React.FC<Props> = ({
                           >
                             {ev.stance}
                           </span>
-                        )}
-                        {ev.succeeded === false && (
-                          <span className="font-mono text-[10px] text-rose-400">FAILED</span>
                         )}
                         {report.evidenceCitations.includes(ev.reference) && (
                           <span className="inline-flex items-center gap-1 text-emerald-400 font-medium">

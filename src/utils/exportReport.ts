@@ -1,9 +1,44 @@
 import { jsPDF } from 'jspdf';
 import { ApprovalRequest, InvestigationReport } from '../types';
 
+export function formatQualitativeConfidence(
+  confidence: number,
+  missingCount = 0
+): { band: 'High' | 'Medium' | 'Low' | 'Insufficient Evidence'; detail: string } {
+  const c = Number(confidence ?? 0);
+  if (missingCount > 0 && c < 0.4) {
+    return { band: 'Insufficient Evidence', detail: 'Escalation / more diagnostics required' };
+  }
+  if (c >= 0.8) {
+    return { band: 'High', detail: 'Qualitative heuristic (uncalibrated)' };
+  }
+  if (c >= 0.55) {
+    return { band: 'Medium', detail: 'Qualitative heuristic (uncalibrated)' };
+  }
+  return { band: 'Low', detail: 'Qualitative heuristic (uncalibrated)' };
+}
+
+function redactExportText(raw: string): string {
+  return String(raw || '')
+    .replace(/AIza[0-9A-Za-z\-_]{20,}/g, '[REDACTED_GOOGLE_KEY]')
+    .replace(/(?:sk_live|sk_test|whsec|jwk_live)_[0-9A-Za-z_\-]+/g, '[REDACTED_CREDENTIAL]')
+    .replace(/SYNTHETIC_PLACEHOLDER_DO_NOT_USE/g, '[REDACTED]')
+    .replace(/\bBearer\s+[A-Za-z0-9\-._~+/]+=*/gi, 'Bearer [REDACTED_TOKEN]')
+    .replace(/(?:api[_-]?key|passcode|password|secret|token)\s*[:=]\s*[^\s,;]+/gi, '[REDACTED_PARAM]');
+}
+
+function sanitizeCsvCell(val: unknown): string {
+  let s = redactExportText(String(val ?? '')).replace(/\r?\n/g, ' ');
+  if (/^[=+\-@\t\r]/.test(s)) {
+    s = `'${s}`;
+  }
+  return `"${s.replace(/"/g, '""')}"`;
+}
+
 export function downloadReportJson(report: InvestigationReport, approval?: ApprovalRequest): void {
   const payload = approval ? { ...report, approvalDetails: approval } : report;
-  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json;charset=utf-8;' });
+  const cleanJson = redactExportText(JSON.stringify(payload, null, 2));
+  const blob = new Blob([cleanJson], { type: 'application/json;charset=utf-8;' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
@@ -13,10 +48,6 @@ export function downloadReportJson(report: InvestigationReport, approval?: Appro
 }
 
 export function downloadReportCsv(report: InvestigationReport): void {
-  const esc = (val: unknown) => {
-    const s = String(val ?? '').replace(/\r?\n/g, ' ').replace(/"/g, '""');
-    return `"${s}"`;
-  };
   const headers = [
     'Investigation ID',
     'Incident/Ticket ID',
@@ -63,7 +94,7 @@ export function downloadReportCsv(report: InvestigationReport): void {
     report.estimatedTimeSavedMinutes,
     report.createdAt,
   ];
-  const csvContent = `${headers.map(esc).join(',')}\n${row.map(esc).join(',')}\n`;
+  const csvContent = `${headers.map(sanitizeCsvCell).join(',')}\n${row.map(sanitizeCsvCell).join(',')}\n`;
   const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
@@ -77,30 +108,33 @@ export function downloadReportPdf(report: InvestigationReport, approval?: Approv
   const hasKannada = /[\u0C80-\u0CFF]/.test(
     `${report.whatHappened || ''} ${report.likelyCause} ${report.recommendedResolution} ${report.customerResponseDraft}`
   );
-  if (hasKannada && typeof window !== 'undefined') {
-    const win = window.open('', '_blank', 'width=860,height=920');
-    if (win) {
-      const escHtml = (s: string) =>
-        s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-      win.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>IncidentProof Report ${escHtml(report.ticketId)}</title>
-        <style>body{font-family:system-ui,-apple-system,"Noto Sans Kannada",sans-serif;padding:32px;color:#0f172a;line-height:1.5}
-        h1{font-size:20px;margin:0 0 6px}h2{font-size:14px;margin:18px 0 6px;border-bottom:1px solid #cbd5e1;padding-bottom:4px}
-        .meta{font-size:11px;color:#475569;margin-bottom:16px}pre{white-space:pre-wrap;background:#f8fafc;padding:10px;border:1px solid #e2e8f0;font-size:11px}</style>
-        </head><body>
-        <h1>IncidentProof AI — Incident Report (${escHtml(report.ticketId)})</h1>
-        <div class="meta">ID: ${escHtml(report.investigationId)} | Language: ${escHtml(report.language)} | Measured: ${(report.executionDurationMs / 1000).toFixed(2)}s | Illustrative Baseline: ${report.manualBaselineMinutes}m</div>
-        <h2>1. Summary & Affected Services</h2>
-        <p>${escHtml(report.whatHappened || report.originalSubject)}<br><strong>Services:</strong> ${escHtml((report.affectedServices || []).join(', ') || 'See trace')}</p>
-        <h2>2. Root Cause & Remediation</h2>
-        <p><strong>Root Cause:</strong> ${escHtml(report.likelyCause)}<br><strong>Resolution:</strong> ${escHtml(report.recommendedResolution)}</p>
-        <h2>3. Response Draft</h2>
-        <pre>${escHtml(report.customerResponseDraft)}</pre>
-        <h2>4. Approval & Verification</h2>
-        <p>${escHtml(approval ? `${approval.id} — Status: ${approval.status} (${approval.reviewerName || 'Pending'})` : 'Not queued')}<br>${escHtml(report.postVerification?.summary || 'Pending verification')}</p>
-        <script>window.onload=()=>window.print();</script></body></html>`);
-      win.document.close();
-      return;
-    }
+  if (hasKannada) {
+    const escHtml = (s: string) =>
+      redactExportText(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const html = `<!doctype html><html><head><meta charset="utf-8"><title>IncidentProof Report ${escHtml(report.ticketId)}</title>
+      <style>body{font-family:system-ui,-apple-system,"Noto Sans Kannada",sans-serif;padding:32px;color:#0f172a;line-height:1.5}
+      h1{font-size:20px;margin:0 0 6px}h2{font-size:14px;margin:18px 0 6px;border-bottom:1px solid #cbd5e1;padding-bottom:4px}
+      .meta{font-size:11px;color:#475569;margin-bottom:16px}pre{white-space:pre-wrap;background:#f8fafc;padding:10px;border:1px solid #e2e8f0;font-size:11px}</style>
+      </head><body>
+      <h1>IncidentProof AI — Incident Report (${escHtml(report.ticketId)})</h1>
+      <div class="meta">ID: ${escHtml(report.investigationId)} | Language: ${escHtml(report.language)} | Measured: ${(report.executionDurationMs / 1000).toFixed(2)}s | Illustrative Baseline: ${report.manualBaselineMinutes}m</div>
+      <h2>1. Summary & Affected Services</h2>
+      <p>${escHtml(report.whatHappened || report.originalSubject)}<br><strong>Services:</strong> ${escHtml((report.affectedServices || []).join(', ') || 'See trace')}</p>
+      <h2>2. Root Cause & Remediation</h2>
+      <p><strong>Root Cause:</strong> ${escHtml(report.likelyCause)}<br><strong>Resolution:</strong> ${escHtml(report.recommendedResolution)}</p>
+      <h2>3. Response Draft</h2>
+      <pre>${escHtml(report.customerResponseDraft)}</pre>
+      <h2>4. Approval & Verification</h2>
+      <p>${escHtml(approval ? `${approval.id} — Status: ${approval.status} (${approval.reviewerName || 'Pending'})` : 'Not queued')}<br>${escHtml(report.postVerification?.summary || 'Pending verification')}</p>
+      </body></html>`;
+    const blob = new Blob([html], { type: 'text/html;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `IncidentProof_${report.ticketId}_Printable_Report.html`;
+    a.click();
+    URL.revokeObjectURL(url);
+    return;
   }
 
   const doc = new jsPDF({ unit: 'pt', format: 'a4' });
@@ -121,7 +155,7 @@ export function downloadReportPdf(report: InvestigationReport, approval?: Approv
     doc.setFont('helvetica', 'bold');
     doc.setFontSize(11);
     doc.setTextColor(15, 23, 42);
-    doc.text(text, margin, y);
+    doc.text(redactExportText(text), margin, y);
     y += 15;
   };
 
@@ -129,7 +163,7 @@ export function downloadReportPdf(report: InvestigationReport, approval?: Approv
     doc.setFont('helvetica', 'normal');
     doc.setFontSize(9.5);
     doc.setTextColor(51, 65, 85);
-    const lines = doc.splitTextToSize(text || '(none)', maxWidth) as string[];
+    const lines = doc.splitTextToSize(redactExportText(text || '(none)'), maxWidth) as string[];
     for (const line of lines) {
       ensureSpace(14);
       doc.text(line, margin, y);
@@ -154,11 +188,12 @@ export function downloadReportPdf(report: InvestigationReport, approval?: Approv
   );
   y += 20;
 
+  const qConf = formatQualitativeConfidence(report.confidence, report.missingEvidence?.length || 0);
   addHeading('1. Executive Summary & Affected Services');
   addBody(
     `What Happened: ${report.whatHappened || report.originalSubject}\n` +
       `Affected Services: ${(report.affectedServices || []).join(', ') || 'See graph'}\n` +
-      `Severity: ${report.classification.severity.toUpperCase()} | Confidence: ${Math.round(report.confidence * 100)}% (${report.confidenceBasis || 'Evidence-grounded'})\n` +
+      `Severity: ${report.classification.severity.toUpperCase()} | Confidence Band: ${qConf.band} (${report.confidenceBasis || qConf.detail})\n` +
       `Outcome: ${report.escalationDecision.shouldEscalate ? `ESCALATED (${report.escalationDecision.targetTeam})` : 'REMEDIATION READY / VERIFIED'}`
   );
 
@@ -168,7 +203,7 @@ export function downloadReportPdf(report: InvestigationReport, approval?: Approv
       (report.hypotheses || [])
         .map(
           (h, idx) =>
-            `H${idx + 1} [${h.isPrimary ? 'PRIMARY' : 'ALT'}, ${Math.round(h.confidence * 100)}%]: ${h.title} | Evidence: ${h.supportingEvidenceIds.join(', ') || 'none'}${h.whyLessLikely ? ` | Why less likely: ${h.whyLessLikely}` : ''}`
+            `H${idx + 1} [${h.isPrimary ? 'PRIMARY' : 'ALT'}, ${h.likelihood.toUpperCase()} likelihood]: ${h.title} | Evidence: ${h.supportingEvidenceIds.join(', ') || 'none'}${h.whyLessLikely ? ` | Why less likely: ${h.whyLessLikely}` : ''}`
         )
         .join('\n')
   );

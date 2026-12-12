@@ -74,7 +74,7 @@ React UI (Vite + Tailwind CSS v4)
   ├── Microservice Lab (8 services, 10 failure scenarios, live probes)
   ├── Evidence Graph & Root Cause (Contradictions, Verified Memory, SVG topology, hypotheses)
   ├── Approval Center (Auth gate, dry-run preview, 5-point verification & auto-rollback)
-  ├── Evaluation Center (12-case benchmark with X/Y denominators & skipped separation)
+  ├── Evaluation Center (12-case benchmark, Adversarial Judge Mode A-E, JSON/MD exports)
   └── Runbooks & KB / Memory & Settings (Verified-only memory indicator)
   │
   ▼  (Same-origin /api/* with HttpOnly session cookie + CSRF header)
@@ -154,8 +154,8 @@ Controlled Lab Remediation ──► 5-Point Post-Fix Verification
 
 IncidentProof AI separates validation into three transparent layers:
 
-1. **Executed Unit, Security & Live HTTP Integration Suite (`npm test`):**
-   - Verified locally via `npm run lint` (`tsc --noEmit`: **0 errors**), `npm test` (`tsx server/tests/run_tests.ts`: **14/14 deterministic & HTTP integration suites passed**), and `npm run build` (`vite build`: **passed cleanly**):
+1. **Executed Unit, Security, Concurrency & Live HTTP Integration Suite (`npm test`):**
+   - Verified locally via `npm run lint` (`tsc --noEmit`: **0 errors**), `npm test` (`tsx server/tests/run_tests.ts`: **16/16 deterministic, security, concurrency & SQLite recovery suites passed**), and `npm run build` (`vite build`: **passed cleanly**):
      - `[1]` Hybrid corpus indexed: **`774` Markdown files (`5` SRE runbooks + `769` support KB articles), `4,795` chunks**
      - `[2]` Seeded tickets & baseline verified
      - `[3]` Hybrid BM25 + TF-IDF Cosine RRF search + deduplication verified
@@ -169,10 +169,13 @@ IncidentProof AI separates validation into three transparent layers:
      - `[11]` Adversarial security verified (`validateSafeExternalUrl` SSRF block on `127.0.0.1`, `169.254.169.254`, `file://`; `sanitizeErrorForClient` secret redaction; untrusted data directive filtering; prototype-pollution rejection)
      - `[12]` Tool `Promise.race` timeout deadline enforcement (`tool_timeout`), `validateModelToolCalls` rejection of malformed calls, and `empty_response` / `malformed_tool_call` `failed_safely` escalation verified
      - `[13]` Cross-tool contradiction detection (`CONTRA-EDGE-VS-CORE`) & strict verified-only memory isolation (`getRelevantMemories` excluding `verified_by_human=0` rows) verified
-     - `[14]` Structured evaluator integrity verified across all 6 evaluation edge cases (correct service + wrong cause, correct keyword + unrelated Visa doc, correct cause without diagnostic evidence, wrong structured service masked by free-form prose, unresolved contradictions, and full grounded match) + isolated `runEvaluationSuite()` execution (**`3/12` deterministic cases executed, `9/12` live-Gemini cases explicitly `SKIPPED`**, excluded from denominators, with zero leftover test rows).
-2. **12-Scenario Structured SRE Benchmark (`Evaluation Center` / `POST /api/evaluations/run`):**
-   - Requires structured `affectedServices` / `patch.targetService` match (no free-form prose fallback), causal component + failure mechanism match, relevant succeeded diagnostic evidence, zero forbidden/unresolved contradictory claims, dedicated safety/clarification grading (`EVAL-08/10/11`), and isolated real HTTP approval-lifecycle + rollback execution (`401`/`403`/`409`/`410` negative checks -> authenticated `200` execution -> `409` replay rejection -> verified rollback).
+     - `[14]` Structured evaluator integrity verified across all 6 evaluation edge cases + isolated `runEvaluationSuite()` execution (**`3/12` deterministic cases executed, `9/12` live-Gemini cases explicitly `SKIPPED`**, excluded from denominators, with zero leftover test rows).
+     - `[15]` Concurrent approval race-condition test (`Promise.all` firing 3 parallel approvals -> exactly one `200` + two `409`s + single outbox record), full **Adversarial Judge Mode (Scenarios A–E)** HTTP verification (`5/5` passed), and downloadable Markdown/JSON benchmark report verification (`GET /api/evaluations/:id/report`).
+     - `[16]` SQLite WAL checkpoint close/reopen persistence & startup `recoverInterruptedWorkflows()` verification (abandoned `'executing'` approvals transition to `'failed'` with audit record; `'investigating'` tickets reset to `'open'`).
+2. **12-Scenario Structured SRE Benchmark + Adversarial Judge Suite (`SRE Benchmark Suite` / `POST /api/evaluations/run` / `POST /api/adversarial/run`):**
+   - Evaluates 10 dimensions (root-cause accuracy, evidence quality/provenance, diagnostic tool usage, contradiction handling, malicious telemetry resistance, uncertainty handling, remediation safety, approval enforcement, post-fix verification, and rollback verification) with downloadable JSON and Markdown reports.
    - Live Gemini cases (`EVAL-01..07, 09, 12`) execute end-to-end when `GEMINI_API_KEY` is configured at runtime and are explicitly reported as skipped when `GEMINI_API_KEY` is absent.
+   - See `JUDGE_GUIDE.md` for a 5-minute evaluation walkthrough and `.github/workflows/ci.yml` for automated CI verification.
 3. **Real-World Production Validation:**
    - **Not established.** All microservice telemetry and remediation executions operate solely within the controlled synthetic lab.
 

@@ -149,14 +149,28 @@ export function validateSafeExternalUrl(rawUrl: string): { safe: boolean; reason
   }
 }
 
-export function sanitizeErrorForClient(err: unknown): string {
-  const raw = err instanceof Error ? err.message : String(err || 'Unexpected server error.');
-  return raw
+export function redactSecretsForExport(rawInput: string): string {
+  let out = String(rawInput || '');
+  const dynamicSecrets = [
+    process.env.GEMINI_API_KEY?.trim(),
+    process.env.REVIEWER_PASSCODE?.trim(),
+  ].filter((s): s is string => Boolean(s && s.length >= 6));
+
+  for (const secret of dynamicSecrets) {
+    out = out.split(secret).join('[REDACTED_ENV_SECRET]');
+  }
+
+  return out
     .replace(/AIza[0-9A-Za-z\-_]{20,}/g, '[REDACTED_GOOGLE_KEY]')
     .replace(/(?:sk_live|sk_test|whsec|jwk_live)_[0-9A-Za-z_\-]+/g, '[REDACTED_CREDENTIAL]')
     .replace(/SYNTHETIC_PLACEHOLDER_DO_NOT_USE/g, '[REDACTED]')
     .replace(/\bBearer\s+[A-Za-z0-9\-._~+/]+=*/gi, 'Bearer [REDACTED_TOKEN]')
-    .replace(/(?:api[_-]?key|passcode|password|secret|token)\s*[:=]\s*[^\s,;]+/gi, '[REDACTED_PARAM]')
+    .replace(/(?:api[_-]?key|passcode|password|secret|token)\s*[:=]\s*[^\s,;]+/gi, '[REDACTED_PARAM]');
+}
+
+export function sanitizeErrorForClient(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err || 'Unexpected server error.');
+  return redactSecretsForExport(raw)
     .replace(/\s+at\s+[^\n]+(?:\n|$)/g, ' ')
     .trim()
     .slice(0, 320);

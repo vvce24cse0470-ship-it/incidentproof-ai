@@ -259,18 +259,21 @@ export function authenticateReviewer(params: {
 
 export function checkCsrfOrigin(req: Request): boolean {
   if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') return true;
-  if (req.headers['x-requested-with'] === 'IncidentProof' || req.headers['x-requested-with'] === 'ResolveFlow') return true;
   const origin = req.headers.origin;
   const host = (req.headers['x-forwarded-host'] as string) || req.headers.host;
-  if (origin && host) {
+  if (origin) {
+    if (!host) return false;
     try {
       const originHost = new URL(origin).host;
-      return originHost === host;
+      if (originHost !== host) return false;
     } catch {
       return false;
     }
   }
-  return false;
+  if (req.headers['x-requested-with'] === 'IncidentProof' || req.headers['x-requested-with'] === 'ResolveFlow') {
+    return true;
+  }
+  return Boolean(origin && host);
 }
 
 export function requireReviewerAuth(req: AuthenticatedRequest, res: Response, next: NextFunction): void {

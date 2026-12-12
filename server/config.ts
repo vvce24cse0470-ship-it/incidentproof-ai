@@ -1,3 +1,4 @@
+import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
@@ -8,6 +9,7 @@ export const TICKETS_DIR = path.join(REPO_ROOT, 'support_tickets');
 export const DB_PATH = process.env.DB_PATH
   ? path.resolve(process.env.DB_PATH)
   : path.join(REPO_ROOT, 'incidentproof.db');
+export const PORT = Number(process.env.PORT || '3000');
 export const TOOL_TIMEOUT_MS = Number(process.env.TOOL_TIMEOUT_MS || '8000');
 
 export const COMPANIES = ['PlatformSRE', 'HackerRank', 'Claude', 'Visa'] as const;
@@ -45,6 +47,58 @@ export const MAX_INVESTIGATION_STEPS = 7;
 export const MAX_TOOL_RETRIES = 1;
 export const MAX_GEMINI_RETRIES = 1;
 export const MAX_UNTRUSTED_INPUT_CHARS = 4000;
+
+export interface SafeStartupConfigSummary {
+  port: number;
+  nodeEnv: string;
+  dbPath: string;
+  dbDirReady: boolean;
+  geminiConfigured: boolean;
+  geminiModel: string;
+  envPasscodeConfigured: boolean;
+  toolTimeoutMs: number;
+  approvalTtlMinutes: number;
+  manualBaselineMinutes: number;
+}
+
+export function validateStartupEnv(): SafeStartupConfigSummary {
+  if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) {
+    throw new Error(`Invalid PORT '${process.env.PORT}': must be an integer between 1 and 65535.`);
+  }
+  if (!Number.isFinite(TOOL_TIMEOUT_MS) || TOOL_TIMEOUT_MS < 100) {
+    throw new Error(`Invalid TOOL_TIMEOUT_MS '${process.env.TOOL_TIMEOUT_MS}': must be >= 100 ms.`);
+  }
+  if (!Number.isFinite(APPROVAL_TTL_MINUTES) || APPROVAL_TTL_MINUTES < 1) {
+    throw new Error(`Invalid APPROVAL_TTL_MINUTES '${process.env.APPROVAL_TTL_MINUTES}': must be >= 1 minute.`);
+  }
+  if (!Number.isFinite(DEFAULT_MANUAL_BASELINE_MINUTES) || DEFAULT_MANUAL_BASELINE_MINUTES < 1) {
+    throw new Error(
+      `Invalid MANUAL_BASELINE_MINUTES '${process.env.MANUAL_BASELINE_MINUTES}': must be >= 1 minute.`
+    );
+  }
+
+  for (const key of Object.keys(process.env)) {
+    if (key.startsWith('VITE_') && /(API_KEY|SECRET|PASSCODE|PASSWORD|TOKEN)/i.test(key) && process.env[key]?.trim()) {
+      throw new Error(`Unsafe client environment variable '${key}' detected: server secrets must never use VITE_* prefix.`);
+    }
+  }
+
+  const dbDir = path.dirname(DB_PATH);
+  fs.mkdirSync(dbDir, { recursive: true });
+
+  return {
+    port: PORT,
+    nodeEnv: process.env.NODE_ENV || 'development',
+    dbPath: DB_PATH,
+    dbDirReady: fs.existsSync(dbDir),
+    geminiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
+    geminiModel: GEMINI_MODEL,
+    envPasscodeConfigured: Boolean(process.env.REVIEWER_PASSCODE?.trim()),
+    toolTimeoutMs: TOOL_TIMEOUT_MS,
+    approvalTtlMinutes: APPROVAL_TTL_MINUTES,
+    manualBaselineMinutes: DEFAULT_MANUAL_BASELINE_MINUTES,
+  };
+}
 
 // Retrieval parameters preserved from original code/config.py
 export const DEFAULT_TOP_K = 5;

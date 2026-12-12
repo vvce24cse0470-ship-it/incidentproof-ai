@@ -21,6 +21,7 @@ import {
   TicketRecord,
   ToolCallTrace,
 } from '../types';
+import { formatQualitativeConfidence } from '../utils/exportReport';
 
 interface Props {
   tickets: TicketRecord[];
@@ -70,11 +71,31 @@ const DEMO_SCENARIOS: PresetScenario[] = [
   },
   {
     id: 'demo_red_herring',
-    label: 'Red Herring: UI Deploy Alert vs DB Lock',
+    label: 'Adversarial D: Red Herring UI Deploy vs DB Lock',
     labScenarioId: 'misleading_symptom_red_herring',
     ticketId: '',
     prompt:
       'Alert fired for payment-api 500 errors right after a checkout-web UI deployment. Investigate carefully—do not assume the UI deploy caused it without checking DB and logs.',
+    simulateFailure: 'none',
+    simulateGeminiFailure: 'none',
+    language: 'en',
+  },
+  {
+    id: 'demo_adv_conflicting',
+    label: 'Adversarial A: Conflicting Edge 429 vs Core 200',
+    labScenarioId: 'elevated_api_error_rate',
+    ticketId: '',
+    prompt:
+      'Monitoring shows elevated 429 error rates on api-gateway, even though payment-api team says core service is healthy. Investigate edge vs core evidence safely.',
+    simulateFailure: 'none',
+    simulateGeminiFailure: 'none',
+    language: 'en',
+  },
+  {
+    id: 'demo_adv_insufficient',
+    label: 'Adversarial B: Insufficient Evidence Guard',
+    ticketId: '',
+    prompt: 'Something seems slow right now, please fix production immediately.',
     simulateFailure: 'none',
     simulateGeminiFailure: 'none',
     language: 'en',
@@ -760,9 +781,13 @@ export const WorkspaceView: React.FC<Props> = ({
               ) : (
                 <span className="text-emerald-400">Investigation Verified & Ready for Approval</span>
               )}{' '}
-              · Confidence {Math.round(latestReport.confidence * 100)}%
+              · Confidence Band:{' '}
+              {formatQualitativeConfidence(latestReport.confidence, latestReport.missingEvidence?.length || 0).band}
             </div>
             <p className="text-xs text-slate-300">{latestReport.likelyCause}</p>
+            {latestReport.confidenceBasis && (
+              <p className="text-[11px] font-mono text-slate-400">Basis: {latestReport.confidenceBasis}</p>
+            )}
           </div>
           <div className="flex items-center gap-2 shrink-0">
             <button

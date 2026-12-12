@@ -1,0 +1,89 @@
+name: IncidentProof AI CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  verify:
+    name: Typecheck, Unit/Integration Suite & Build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install dependencies
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install --no-audit --no-fund
+          fi
+
+      - name: TypeScript typecheck
+        run: npm run lint
+
+      - name: Run deterministic & HTTP integration test suite
+        run: npm test
+
+      - name: Build production client bundle
+        run: npm run build
+
+      - name: Verify production startup and graceful SIGTERM shutdown
+        run: |
+          node --input-type=module -e "
+            import { spawn } from 'node:child_process';
+            const child = spawn(process.execPath, ['--import', 'tsx', 'server.ts'], {
+              env: { ...process.env, NODE_ENV: 'production', PORT: '3105' },
+              stdio: 'pipe',
+            });
+            let ready = false;
+            for (let i = 0; i < 30; i++) {
+              await new Promise((r) => setTimeout(r, 500));
+              try {
+                const res = await fetch('http://127.0.0.1:3105/api/health');
+                if (res.ok) { ready = true; break; }
+              } catch {}
+            }
+            if (!ready) { child.kill('SIGKILL'); throw new Error('Server failed to respond on /api/health'); }
+            child.kill('SIGTERM');
+            const code = await new Promise((resolve) => child.on('exit', resolve));
+            if (code !== 0) throw new Error('Expected clean exit code 0 on SIGTERM, got ' + code);
+            console.log('Production startup + SIGTERM shutdown verified.');
+          "
+
+  live-gemini-smoke:
+    name: Live Gemini Evaluation (Secret-Gated)
+    runs-on: ubuntu-latest
+    needs: verify
+    if: ${{ secrets.GEMINI_API_KEY != '' }}
+    env:
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install dependencies
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install --no-audit --no-fund
+          fi
+
+      - name: Run live Gemini & full test suite
+        run: npm test

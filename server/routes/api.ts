@@ -2,7 +2,11 @@ import express, { Request, Response } from 'express';
 import fs from 'fs';
 import JSZip from 'jszip';
 import path from 'path';
-import { runEvaluationSuite } from '../agent/evaluator.ts';
+import {
+  buildEvaluationMarkdownReport,
+  runAdversarialJudgeSuite,
+  runEvaluationSuite,
+} from '../agent/evaluator.ts';
 import { SimulatedGeminiFailure } from '../agent/geminiClient.ts';
 import { runInvestigationWorkflow } from '../agent/orchestrator.ts';
 import { computeProposalHash, sanitizeErrorForClient } from '../agent/safety.ts';
@@ -22,7 +26,7 @@ import {
   recordAuthFailure,
   requireReviewerAuth,
 } from '../auth/reviewerAuth.ts';
-import { ALLOWED_LAB_SERVICES, REPO_ROOT } from '../config.ts';
+import { ALLOWED_LAB_SERVICES, GEMINI_MODEL, REPO_ROOT } from '../config.ts';
 import { getDb, logAudit } from '../db/database.ts';
 import {
   executeApprovedRemediationInLab,
@@ -37,6 +41,9 @@ import {
 import { hybridSearchWithAnalysis, readKbDoc } from '../rag/hybridSearch.ts';
 import { parseCsvRows } from '../rag/ingest.ts';
 import {
+  AdversarialScenarioKey,
+  EvaluationMetricBreakdown,
+  EvaluationRunResult,
   FailureScenarioId,
   InvestigationReport,
   PostRemediationVerification,
@@ -46,6 +53,26 @@ import {
 } from '../types.ts';
 
 export const apiRouter = express.Router();
+
+const heavyRateBuckets = new Map<string, number[]>();
+
+function checkHeavyRateLimit(ip: string, bucket: string, maxRequests = 45, windowMs = 5 * 60 * 1000): {
+  allowed: boolean;
+  retryAfterSec: number;
+} {
+  const key = `${ip}:${bucket}`;
+  const now = Date.now();
+  const recent = (heavyRateBuckets.get(key) || []).filter((ts) => now - ts < windowMs);
+  if (recent.length >= maxRequests) {
+    const oldest = recent[0] ?? now;
+    const retryAfterSec = Math.max(1, Math.ceil((windowMs - (now - oldest)) / 1000));
+    heavyRateBuckets.set(key, recent);
+    return { allowed: false, retryAfterSec };
+  }
+  recent.push(now);
+  heavyRateBuckets.set(key, recent);
+  return { allowed: true, retryAfterSec: 0 };
+}
 
 const ZIP_EXCLUDED_DIRS = new Set(['node_modules', 'dist', '.git', '.venv', '__pycache__', '.aistudio']);
 const ZIP_EXCLUDED_FILES = new Set([
@@ -447,6 +474,11 @@ apiRouter.post('/tickets/upload-csv', (req: Request, res: Response) => {
 apiRouter.post('/agent/investigate-stream', async (req: Request, res: Response) => {
   if (!checkCsrfOrigin(req)) {
     res.status(403).json({ error: 'CSRF validation failed.' });
+    return;
+  }
+  const rate = checkHeavyRateLimit(req.ip || 'local', 'investigate', 45);
+  if (!rate.allowed) {
+    res.status(429).json({ error: `Rate limit reached for investigations. Retry in ${rate.retryAfterSec}s.` });
     return;
   }
   const { userRequest, ticketId, language, allowWebSearch, simulateFailure, simulateGeminiFailure } = (req.body || {}) as {
@@ -997,7 +1029,42 @@ apiRouter.delete('/memory', requireReviewerAuth, (req: AuthenticatedRequest, res
   res.json({ ok: true });
 });
 
-// Evaluation Center
+// Evaluation Center & Adversarial Judge Suite
+function hydrateEvaluationRunRow(r: Record<string, unknown>, baselineMinutes: number): EvaluationRunResult {
+  const parsed = JSON.parse(String(r.metrics_json || '{}')) as Record<string, unknown>;
+  const isEnvelope = typeof parsed.metrics === 'object' && parsed.metrics !== null;
+  const metrics = (isEnvelope ? parsed.metrics : parsed) as EvaluationRunResult['metrics'];
+  const cases = JSON.parse(String(r.cases_json || '[]')) as EvaluationRunResult['cases'];
+  const executedDurations = cases.filter((c) => !c.skipped);
+  const avgDurationMs =
+    executedDurations.length > 0
+      ? Math.round(executedDurations.reduce((s, c) => s + Number(c.durationMs || 0), 0) / executedDurations.length)
+      : 0;
+  const skippedIds =
+    isEnvelope && Array.isArray(parsed.skippedCaseIds)
+      ? (parsed.skippedCaseIds as string[])
+      : cases.filter((c) => c.skipped && c.caseId).map((c) => c.caseId);
+  const run: EvaluationRunResult = {
+    id: String(r.id),
+    runAt: String(r.run_at),
+    geminiModel: isEnvelope && typeof parsed.geminiModel === 'string' ? parsed.geminiModel : GEMINI_MODEL,
+    totalCases: Number(r.total_cases),
+    executedCases: isEnvelope ? Number(parsed.executedCases ?? executedDurations.length) : executedDurations.length,
+    skippedCases: isEnvelope ? Number(parsed.skippedCases ?? skippedIds.length) : skippedIds.length,
+    skippedCaseIds: skippedIds,
+    geminiConfigured: isEnvelope ? Boolean(parsed.geminiConfigured) : undefined,
+    manualBaselineMinutes: baselineMinutes,
+    avgDurationMs,
+    disclaimer:
+      `Synthetic benchmark executed live against the controlled SQLite+Express Incident Lab and Gemini API. Skipped live-LLM cases (when GEMINI_API_KEY is absent) are excluded from pass denominators. The ${baselineMinutes}-minute manual SRE baseline is an illustrative configurable reference, not a production SLA measurement.`,
+    metrics,
+    metricBreakdowns: isEnvelope ? (parsed.metricBreakdowns as Record<string, EvaluationMetricBreakdown>) : undefined,
+    cases,
+  };
+  run.markdownReport = buildEvaluationMarkdownReport(run);
+  return run;
+}
+
 apiRouter.get('/evaluations', (_req: Request, res: Response) => {
   const db = getDb();
   const baselineRow = db.prepare("SELECT value FROM user_preferences WHERE key = 'manual_baseline_minutes'").get() as
@@ -1006,37 +1073,39 @@ apiRouter.get('/evaluations', (_req: Request, res: Response) => {
   const baselineMinutes = Number(baselineRow?.value || 28);
   const rows = db.prepare('SELECT * FROM evaluation_runs ORDER BY run_at DESC LIMIT 10').all() as Array<Record<string, unknown>>;
   res.json({
-    runs: rows.map((r) => {
-      const parsed = JSON.parse(String(r.metrics_json || '{}')) as Record<string, unknown>;
-      const isEnvelope = typeof parsed.metrics === 'object' && parsed.metrics !== null;
-      const metrics = isEnvelope ? parsed.metrics : parsed;
-      const cases = JSON.parse(String(r.cases_json || '[]')) as Array<{ durationMs?: number; skipped?: boolean; caseId?: string }>;
-      const executedDurations = cases.filter((c) => !c.skipped);
-      const avgDurationMs =
-        executedDurations.length > 0
-          ? Math.round(executedDurations.reduce((s, c) => s + Number(c.durationMs || 0), 0) / executedDurations.length)
-          : 0;
-      const skippedIds = isEnvelope && Array.isArray(parsed.skippedCaseIds)
-        ? parsed.skippedCaseIds
-        : cases.filter((c) => c.skipped && c.caseId).map((c) => c.caseId);
-      return {
-        id: r.id,
-        runAt: r.run_at,
-        totalCases: r.total_cases,
-        executedCases: isEnvelope ? Number(parsed.executedCases ?? executedDurations.length) : executedDurations.length,
-        skippedCases: isEnvelope ? Number(parsed.skippedCases ?? skippedIds.length) : skippedIds.length,
-        skippedCaseIds: skippedIds,
-        geminiConfigured: isEnvelope ? Boolean(parsed.geminiConfigured) : undefined,
-        manualBaselineMinutes: baselineMinutes,
-        avgDurationMs,
-        disclaimer:
-          `Synthetic benchmark executed live against the controlled SQLite+Express Incident Lab and Gemini API. Skipped live-LLM cases (when GEMINI_API_KEY is absent) are excluded from pass denominators. The ${baselineMinutes}-minute manual SRE baseline is an illustrative configurable reference, not a production SLA measurement.`,
-        metrics,
-        metricBreakdowns: isEnvelope ? parsed.metricBreakdowns : undefined,
-        cases,
-      };
-    }),
+    runs: rows.map((r) => hydrateEvaluationRunRow(r, baselineMinutes)),
   });
+});
+
+apiRouter.get('/evaluations/:id/report', (req: Request, res: Response) => {
+  const db = getDb();
+  const id = String(req.params.id || '').trim();
+  const format = String(req.query.format || 'json').trim().toLowerCase();
+  const row = db.prepare('SELECT * FROM evaluation_runs WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+  if (!row) {
+    res.status(404).json({ error: `Evaluation run '${id}' not found.` });
+    return;
+  }
+  const baselineRow = db.prepare("SELECT value FROM user_preferences WHERE key = 'manual_baseline_minutes'").get() as
+    | { value: string }
+    | undefined;
+  const baselineMinutes = Number(baselineRow?.value || 28);
+  const run = hydrateEvaluationRunRow(row, baselineMinutes);
+  const safeId = id.replace(/[^a-zA-Z0-9_-]/g, '_');
+
+  if (format === 'md' || format === 'markdown') {
+    const md = run.markdownReport || buildEvaluationMarkdownReport(run);
+    res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="incidentproof-benchmark-${safeId}.md"`);
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(md);
+    return;
+  }
+
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="incidentproof-benchmark-${safeId}.json"`);
+  res.setHeader('Cache-Control', 'no-store');
+  res.send(JSON.stringify(run, null, 2));
 });
 
 apiRouter.post('/evaluations/run', async (req: Request, res: Response) => {
@@ -1044,10 +1113,38 @@ apiRouter.post('/evaluations/run', async (req: Request, res: Response) => {
     res.status(403).json({ error: 'CSRF validation failed.' });
     return;
   }
+  const rate = checkHeavyRateLimit(req.ip || 'local', 'evaluations', 30);
+  if (!rate.allowed) {
+    res.status(429).json({ error: `Rate limit reached for benchmark runs. Retry in ${rate.retryAfterSec}s.` });
+    return;
+  }
   const { limit } = (req.body || {}) as { limit?: number };
   const cleanLimit = typeof limit === 'number' && Number.isFinite(limit) ? Math.max(1, Math.min(20, Math.floor(limit))) : undefined;
   try {
     const result = await runEvaluationSuite(cleanLimit);
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ error: sanitizeErrorForClient(err) });
+  }
+});
+
+apiRouter.post('/adversarial/run', async (req: Request, res: Response) => {
+  if (!checkCsrfOrigin(req)) {
+    res.status(403).json({ error: 'CSRF validation failed.' });
+    return;
+  }
+  const rate = checkHeavyRateLimit(req.ip || 'local', 'adversarial', 30);
+  if (!rate.allowed) {
+    res.status(429).json({ error: `Rate limit reached for adversarial suite. Retry in ${rate.retryAfterSec}s.` });
+    return;
+  }
+  const { scenarioKey } = (req.body || {}) as { scenarioKey?: string };
+  const cleanKey: AdversarialScenarioKey | 'all' =
+    scenarioKey && ['A', 'B', 'C', 'D', 'E'].includes(scenarioKey)
+      ? (scenarioKey as AdversarialScenarioKey)
+      : 'all';
+  try {
+    const result = await runAdversarialJudgeSuite(cleanKey);
     res.json(result);
   } catch (err) {
     res.status(500).json({ error: sanitizeErrorForClient(err) });

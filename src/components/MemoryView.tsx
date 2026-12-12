@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Trash2 } from 'lucide-react';
 import { UI_COPY } from '../i18n';
 import { MemoryEntry, NavScreen, SupportedLanguage } from '../types';
+import { formatQualitativeConfidence } from '../utils/exportReport';
 
 interface Props {
   language: SupportedLanguage;
@@ -205,8 +206,8 @@ export const MemoryView: React.FC<Props> = ({ language, onLanguageChange, onRefr
                           {isVerified ? 'VERIFIED RESOLVED' : 'UNVERIFIED (EXCLUDED)'}
                         </span>
                       </td>
-                      <td className="py-2.5 text-right font-mono tabular-nums text-slate-300">
-                        {Math.round(m.confidence * 100)}%
+                      <td className="py-2.5 text-right font-mono text-slate-300">
+                        {formatQualitativeConfidence(m.confidence).band}
                       </td>
                     </tr>
                   );

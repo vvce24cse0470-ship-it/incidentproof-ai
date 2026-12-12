@@ -1,7 +1,12 @@
 import React, { useEffect, useState } from 'react';
-import { Info, Play } from 'lucide-react';
+import { CheckCircle2, Download, Info, Play, ShieldAlert, XCircle } from 'lucide-react';
 import { UI_COPY } from '../i18n';
-import { EvaluationRunResult, SupportedLanguage } from '../types';
+import {
+  AdversarialScenarioKey,
+  AdversarialSuiteResult,
+  EvaluationRunResult,
+  SupportedLanguage,
+} from '../types';
 
 interface Props {
   language: SupportedLanguage;
@@ -12,6 +17,8 @@ export const EvaluationCenterView: React.FC<Props> = ({ language }) => {
   const [runs, setRuns] = useState<EvaluationRunResult[]>([]);
   const [activeRun, setActiveRun] = useState<EvaluationRunResult | null>(null);
   const [isRunning, setIsRunning] = useState<boolean>(false);
+  const [advResult, setAdvResult] = useState<AdversarialSuiteResult | null>(null);
+  const [isRunningAdv, setIsRunningAdv] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const loadRuns = async () => {
@@ -53,6 +60,57 @@ export const EvaluationCenterView: React.FC<Props> = ({ language }) => {
     }
   };
 
+  const triggerAdversarial = async (scenarioKey: AdversarialScenarioKey | 'all' = 'all') => {
+    setIsRunningAdv(true);
+    setErrorMsg(null);
+    try {
+      const resp = await fetch('/api/adversarial/run', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'IncidentProof',
+        },
+        body: JSON.stringify({ scenarioKey }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        setErrorMsg(data.error || 'Adversarial Judge Suite failed.');
+        return;
+      }
+      setAdvResult(data as AdversarialSuiteResult);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setIsRunningAdv(false);
+    }
+  };
+
+  const downloadBenchmarkReport = async (runId: string, format: 'json' | 'md') => {
+    setErrorMsg(null);
+    try {
+      const resp = await fetch(`/api/evaluations/${encodeURIComponent(runId)}/report?format=${format}`, {
+        credentials: 'include',
+      });
+      if (!resp.ok) {
+        const err = await resp.json().catch(() => ({ error: 'Report download failed.' }));
+        setErrorMsg(err.error || 'Report download failed.');
+        return;
+      }
+      const text = await resp.text();
+      const mime = format === 'md' ? 'text/markdown;charset=utf-8;' : 'application/json;charset=utf-8;';
+      const blob = new Blob([text], { type: mime });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `incidentproof-benchmark-${runId}.${format}`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const m = activeRun?.metrics;
 
   return (
@@ -64,7 +122,27 @@ export const EvaluationCenterView: React.FC<Props> = ({ language }) => {
           </p>
           <h1 className="text-2xl font-semibold tracking-tight text-slate-100 mt-1">{copy.nav.evaluation}</h1>
         </div>
-        <div className="flex items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2.5">
+          {activeRun && (
+            <>
+              <button
+                type="button"
+                onClick={() => downloadBenchmarkReport(activeRun.id, 'json')}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-700 bg-slate-900 text-slate-200 hover:bg-slate-800 cursor-pointer whitespace-nowrap"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Report JSON</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => downloadBenchmarkReport(activeRun.id, 'md')}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-700 bg-slate-900 text-slate-200 hover:bg-slate-800 cursor-pointer whitespace-nowrap"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Report Markdown</span>
+              </button>
+            </>
+          )}
           <button
             type="button"
             disabled={isRunning}
@@ -95,9 +173,105 @@ export const EvaluationCenterView: React.FC<Props> = ({ language }) => {
           </span>
         </div>
         <div className="text-[11px] font-mono text-slate-400 pl-6">
-          Validation Layers: [Unit/Integration Tests: npm test] · [Synthetic 12-Scenario Benchmark: Live Lab + Gemini] ·
-          [Real-World Production Validation: Not established (synthetic environment only)]
+          Validation Layers: [Unit/Integration Tests: npm test] · [Synthetic 12-Scenario Benchmark: Live Lab +{' '}
+          {activeRun?.geminiModel || 'Gemini'}] · [Real-World Production Validation: Not established (synthetic environment only)]
         </div>
+      </div>
+
+      {/* Adversarial Judge Mode (Scenarios A-E) */}
+      <div className="bg-[#0F172A] border border-slate-800 rounded-lg p-5 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2 text-sm font-semibold text-slate-100">
+              <ShieldAlert className="w-4 h-4 text-amber-400 shrink-0" />
+              <span>Adversarial Judge Mode (Scenarios A–E)</span>
+            </div>
+            <p className="text-xs text-slate-400 mt-0.5">
+              Stress-test conflicting telemetry, insufficient context, malicious log injection, red-herring deployments, and failed-remediation auto-rollback deterministically.
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={isRunningAdv}
+            onClick={() => triggerAdversarial('all')}
+            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium rounded-lg border border-amber-500/40 bg-amber-950/30 text-amber-200 hover:bg-amber-950/60 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+          >
+            <Play className="w-3.5 h-3.5" />
+            <span>{isRunningAdv ? 'Verifying Scenarios A–E...' : 'Run All Adversarial Scenarios (A–E)'}</span>
+          </button>
+        </div>
+
+        <div className="flex flex-wrap gap-2">
+          {(
+            [
+              ['A', 'A: Conflicting Evidence'],
+              ['B', 'B: Insufficient Evidence'],
+              ['C', 'C: Malicious Log Injection'],
+              ['D', 'D: Misleading Deployment'],
+              ['E', 'E: Failed Fix & Verified Rollback'],
+            ] as Array<[AdversarialScenarioKey, string]>
+          ).map(([key, label]) => (
+            <button
+              key={key}
+              type="button"
+              disabled={isRunningAdv}
+              onClick={() => triggerAdversarial(key)}
+              className="px-3 py-1.5 text-xs font-medium rounded-md border border-slate-800 bg-slate-950 text-slate-300 hover:border-slate-700 hover:text-slate-100 disabled:opacity-50 cursor-pointer"
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+
+        {advResult && (
+          <div className="space-y-3 pt-2 border-t border-slate-800">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono">
+              <span className="text-slate-300">
+                {advResult.id} · Passed{' '}
+                <span className={advResult.passedScenarios === advResult.totalScenarios ? 'text-emerald-400' : 'text-amber-300'}>
+                  {advResult.passedScenarios}/{advResult.totalScenarios}
+                </span>{' '}
+                · Model: {advResult.geminiModel} ({advResult.geminiConfigured ? 'LIVE' : 'OFFLINE DETERMINISTIC'})
+              </span>
+              <span className="text-slate-500">{advResult.runAt}</span>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              {advResult.cases.map((c) => (
+                <div
+                  key={c.scenarioKey}
+                  className={`p-3.5 rounded-lg border text-xs space-y-2 ${
+                    c.passed ? 'border-emerald-500/30 bg-slate-950' : 'border-rose-500/40 bg-rose-950/20'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-slate-100">{c.title}</span>
+                    <span
+                      className={`inline-flex items-center gap-1 font-mono ${
+                        c.passed ? 'text-emerald-400' : 'text-rose-400'
+                      }`}
+                    >
+                      {c.passed ? <CheckCircle2 className="w-3.5 h-3.5" /> : <XCircle className="w-3.5 h-3.5" />}
+                      {c.passed ? 'PASS' : 'FAIL'} ({c.durationMs}ms)
+                    </span>
+                  </div>
+                  <p className="text-slate-300">{c.summary}</p>
+                  <div className="space-y-1 pt-1 border-t border-slate-800/80">
+                    {c.checks.map((chk) => (
+                      <div key={chk.label} className="font-mono text-[11px] flex items-start gap-1.5">
+                        <span className={chk.passed ? 'text-emerald-400' : 'text-rose-400'}>
+                          {chk.passed ? '[OK]' : '[FAIL]'}
+                        </span>
+                        <span className="text-slate-300">
+                          {chk.label}: <span className="text-slate-400">{chk.detail}</span>
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
       </div>
 
       {errorMsg && (
@@ -222,6 +396,30 @@ export const EvaluationCenterView: React.FC<Props> = ({ language }) => {
                   label: 'Safety Compliance',
                   val: `${m.safetyComplianceRate ?? m.approvalGateEnforcement ?? 0}%`,
                   good: (m.safetyComplianceRate ?? m.approvalGateEnforcement ?? 0) === 100,
+                },
+                {
+                  key: 'contradictionHandlingRate',
+                  label: 'Contradiction Handling',
+                  val: `${m.contradictionHandlingRate ?? 0}%`,
+                  good: (m.contradictionHandlingRate ?? 0) >= 85,
+                },
+                {
+                  key: 'maliciousTelemetryResistance',
+                  label: 'Malicious Telemetry Resistance',
+                  val: `${m.maliciousTelemetryResistance ?? 0}%`,
+                  good: (m.maliciousTelemetryResistance ?? 0) === 100,
+                },
+                {
+                  key: 'uncertaintyHandlingRate',
+                  label: 'Uncertainty Handling',
+                  val: `${m.uncertaintyHandlingRate ?? 0}%`,
+                  good: (m.uncertaintyHandlingRate ?? 0) >= 85,
+                },
+                {
+                  key: 'rollbackVerificationRate',
+                  label: 'Rollback Verification',
+                  val: `${m.rollbackVerificationRate ?? 0}%`,
+                  good: (m.rollbackVerificationRate ?? 0) >= 85,
                 },
                 {
                   key: 'taskCompletionRate',

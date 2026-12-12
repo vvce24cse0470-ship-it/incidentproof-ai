@@ -10,6 +10,7 @@ import {
   NavScreen,
   SupportedLanguage,
 } from '../types';
+import { formatQualitativeConfidence } from '../utils/exportReport';
 
 interface Props {
   data: DashboardData | null;
@@ -451,8 +452,8 @@ export const DashboardView: React.FC<Props> = ({
                             : 'Remediation Ready'}
                         </span>
                       </td>
-                      <td className="py-3 pr-3 text-right font-mono tabular-nums text-xs text-slate-300">
-                        {Math.round(inv.confidence * 100)}%
+                      <td className="py-3 pr-3 text-right font-mono text-xs text-slate-300">
+                        {formatQualitativeConfidence(inv.confidence, inv.missingEvidence?.length || 0).band}
                       </td>
                       <td className="py-3 text-right font-mono tabular-nums text-xs text-slate-400">
                         {(inv.executionDurationMs / 1000).toFixed(1)}s

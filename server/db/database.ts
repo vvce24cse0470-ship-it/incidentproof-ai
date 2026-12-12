@@ -1,16 +1,90 @@
+import fs from 'fs';
+import path from 'path';
 import { DatabaseSync } from 'node:sqlite';
+import { redactSecretsForExport } from '../agent/safety.ts';
 import { DB_PATH, DEFAULT_MANUAL_BASELINE_MINUTES } from '../config.ts';
 
 let dbInstance: DatabaseSync | null = null;
 
 export function getDb(): DatabaseSync {
   if (dbInstance) return dbInstance;
+  fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
   const db = new DatabaseSync(DB_PATH);
   db.exec('PRAGMA journal_mode = WAL;');
   db.exec('PRAGMA synchronous = NORMAL;');
+  db.exec('PRAGMA busy_timeout = 5000;');
   initSchema(db);
   dbInstance = db;
+  recoverInterruptedWorkflows(db);
   return db;
+}
+
+export function recoverInterruptedWorkflows(targetDb?: DatabaseSync): {
+  recoveredApprovals: number;
+  recoveredTickets: number;
+} {
+  const db = targetDb || getDb();
+  const now = new Date().toISOString();
+
+  const stuckApprovals = db
+    .prepare(`SELECT id, ticket_id FROM approvals WHERE status = 'executing'`)
+    .all() as Array<{ id: string; ticket_id: string }>;
+
+  for (const apr of stuckApprovals) {
+    db.prepare(
+      `UPDATE approvals
+       SET status = 'failed',
+           decided_at = COALESCE(decided_at, ?),
+           reviewer_note = CASE
+             WHEN reviewer_note = '' THEN 'Interrupted before execution completed; marked failed on startup.'
+             ELSE reviewer_note || ' [Interrupted before completion; recovered on startup]'
+           END
+       WHERE id = ? AND status = 'executing'`
+    ).run(now, apr.id);
+
+    db.prepare(`INSERT INTO audit_log (timestamp, actor, action, target_id, details_json) VALUES (?, ?, ?, ?, ?)`).run(
+      now,
+      'system_recovery',
+      'interrupted_execution_recovered',
+      apr.id,
+      JSON.stringify({ ticketId: apr.ticket_id, previousStatus: 'executing', recoveredStatus: 'failed' })
+    );
+  }
+
+  const resetTicketsRes = db
+    .prepare(`UPDATE tickets SET status = 'open', updated_at = ? WHERE status = 'investigating'`)
+    .run(now);
+  const recoveredTickets = Number(resetTicketsRes.changes || 0);
+  if (recoveredTickets > 0) {
+    db.prepare(`INSERT INTO audit_log (timestamp, actor, action, target_id, details_json) VALUES (?, ?, ?, ?, ?)`).run(
+      now,
+      'system_recovery',
+      'interrupted_tickets_reset',
+      'tickets',
+      JSON.stringify({ recoveredTickets })
+    );
+  }
+
+  return {
+    recoveredApprovals: stuckApprovals.length,
+    recoveredTickets,
+  };
+}
+
+export function closeDbSafely(): void {
+  if (!dbInstance) return;
+  try {
+    dbInstance.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+  } catch {
+    // Ignore checkpoint errors if database is already closing
+  }
+  try {
+    dbInstance.close();
+  } catch {
+    // Ignore close errors during shutdown
+  } finally {
+    dbInstance = null;
+  }
 }
 
 function ensureColumn(db: DatabaseSync, table: string, column: string, defSql: string): void {
@@ -269,11 +343,12 @@ function initSchema(db: DatabaseSync): void {
 
 export function logAudit(actor: string, action: string, targetId: string, details: Record<string, unknown> = {}): void {
   const db = getDb();
+  const safeJson = redactSecretsForExport(JSON.stringify(details));
   db.prepare(`INSERT INTO audit_log (timestamp, actor, action, target_id, details_json) VALUES (?, ?, ?, ?, ?)`).run(
     new Date().toISOString(),
     actor,
     action,
     targetId,
-    JSON.stringify(details)
+    safeJson
   );
 }
