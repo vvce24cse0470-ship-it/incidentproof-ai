@@ -5,7 +5,7 @@ import path from 'path';
 import { runEvaluationSuite } from '../agent/evaluator.ts';
 import { SimulatedGeminiFailure } from '../agent/geminiClient.ts';
 import { runInvestigationWorkflow } from '../agent/orchestrator.ts';
-import { computeProposalHash } from '../agent/safety.ts';
+import { computeProposalHash, sanitizeErrorForClient } from '../agent/safety.ts';
 import { SimulatedFailureTarget, updateTicketStatusWithApproval } from '../agent/tools.ts';
 import {
   AuthenticatedRequest,
@@ -156,13 +156,22 @@ apiRouter.post('/lab/reset', (req: Request, res: Response) => {
 apiRouter.post('/lab/rollback/:snapshotId', requireReviewerAuth, (req: AuthenticatedRequest, res: Response) => {
   const reviewer = req.reviewer!;
   const snapshotId = String(req.params.snapshotId || '').trim();
-  const result = rollbackLabToSnapshot(snapshotId, reviewer.email);
+  const targetService =
+    typeof req.body?.targetService === 'string'
+      ? req.body.targetService.trim()
+      : typeof req.query.targetService === 'string'
+      ? req.query.targetService.trim()
+      : undefined;
+  const result = rollbackLabToSnapshot(snapshotId, reviewer.email, targetService);
   if (!result.ok) {
-    res.status(404).json({ error: result.error || 'Snapshot rollback failed.' });
+    const status = result.error?.toLowerCase().includes('not found') ? 404 : 422;
+    res.status(status).json({ error: result.error || 'Snapshot rollback failed.', verified: false });
     return;
   }
   res.json({
     ok: true,
+    verified: result.verified ?? true,
+    probe: result.probe,
     snapshotId,
     snapshot: getLabSnapshot(),
     logs: getLabLogs({ limit: 50 }),
@@ -475,7 +484,7 @@ apiRouter.post('/agent/investigate-stream', async (req: Request, res: Response) 
     sendEvent('done', result);
     res.end();
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'Investigation failed safely.';
+    const message = sanitizeErrorForClient(err);
     sendEvent('error', { message });
     res.end();
   }
@@ -626,7 +635,7 @@ apiRouter.post('/approvals/:id/approve', requireReviewerAuth, (req: Authenticate
     // Step 2: Execute real Incident Lab remediation ONLY when actionType === 'apply_lab_remediation'
     let postVerification: PostRemediationVerification | null = null;
     let finalTicketStatus = payload.newTicketStatus;
-    let finalApprovalStatus: 'verified' | 'failed' | 'executed' = 'executed';
+    let finalApprovalStatus: 'verified' | 'failed' | 'rolled_back' | 'rollback_failed' | 'executed' = 'executed';
 
     if (row.action_type === 'apply_lab_remediation' && payload.remediationPlan) {
       const remRes = executeApprovedRemediationInLab(payload.remediationPlan, reviewer.email);
@@ -636,13 +645,32 @@ apiRouter.post('/approvals/:id/approve', requireReviewerAuth, (req: Authenticate
         snapshotId: remRes.snapshotId,
         beforeProbe: remRes.beforeProbe,
         afterProbe: remRes.afterProbe,
+        dependentProbes: remRes.dependentProbes,
+        checks: remRes.checks,
+        newlyIntroducedErrors: remRes.newlyIntroducedErrors,
         afterDbState: remRes.afterDbState,
         resolved: remRes.ok && remRes.resolved,
         summary: remRes.summary,
       };
       if (!remRes.ok || !remRes.resolved) {
         finalTicketStatus = 'escalated';
-        finalApprovalStatus = 'failed';
+        // Policy-authorized automatic safe rollback using captured pre-change snapshot
+        const rbRes = rollbackLabToSnapshot(
+          remRes.snapshotId,
+          'auto_rollback_policy',
+          payload.remediationPlan.patch.targetService
+        );
+        postVerification.autoRollbackAttempted = true;
+        if (rbRes.ok && rbRes.verified) {
+          postVerification.rollbackVerified = true;
+          postVerification.rollbackSummary = `Automatic rollback to snapshot ${remRes.snapshotId} verified (restored pre-change config, DB state, and probe HTTP ${rbRes.probe?.actualStatus ?? '?'}).`;
+          finalApprovalStatus = 'rolled_back';
+        } else {
+          postVerification.rollbackVerified = false;
+          postVerification.rollbackError = rbRes.error || 'Snapshot restoration check failed.';
+          postVerification.rollbackSummary = `Automatic rollback FAILED: ${postVerification.rollbackError}`;
+          finalApprovalStatus = 'rollback_failed';
+        }
       } else {
         finalTicketStatus = 'resolved';
         finalApprovalStatus = 'verified';
@@ -658,11 +686,21 @@ apiRouter.post('/approvals/:id/approve', requireReviewerAuth, (req: Authenticate
           postVerification ? JSON.stringify(postVerification) : null,
           id
         );
+        logAudit(reviewer.email, 'approval_ticket_mutation_rejected', id, {
+          ticketId: row.ticket_id,
+          error: mutation.error,
+        });
         res.status(403).json({ error: mutation.error });
         return;
       }
 
       const outboxId = `OUT-${Date.now()}`;
+      const verificationBody = postVerification
+        ? `${finalBody}\n\n[Post-Remediation Verification]\n${postVerification.summary}${
+            postVerification.autoRollbackAttempted ? `\n[Auto-Rollback Status]\n${postVerification.rollbackSummary}` : ''
+          }`
+        : finalBody;
+
       db.prepare(
         `INSERT INTO outbox_emails (id, approval_id, ticket_id, to_email, subject, body, language, sent_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
@@ -672,7 +710,7 @@ apiRouter.post('/approvals/:id/approve', requireReviewerAuth, (req: Authenticate
         String(row.ticket_id),
         payload.recipientEmail || 'oncall-sre@incidentproof.local',
         payload.emailSubject || `Incident Update [${row.ticket_id}]`,
-        postVerification ? `${finalBody}\n\n[Post-Remediation Verification]\n${postVerification.summary}` : finalBody,
+        verificationBody,
         payload.language || 'en',
         now
       );
@@ -702,32 +740,57 @@ apiRouter.post('/approvals/:id/approve', requireReviewerAuth, (req: Authenticate
         );
       }
 
-      // Only promote findings to trusted verified memory when remediation actually passed verification (or non-lab action succeeded)
+      // Strictly ONLY verified resolved outcomes are promoted into reusable memory_store patterns
       if (finalApprovalStatus === 'verified' || (finalApprovalStatus === 'executed' && finalTicketStatus === 'resolved')) {
+        const invData = invRow ? (JSON.parse(invRow.report_json) as InvestigationReport) : null;
+        const ticketRow = db.prepare('SELECT company, subject, product_area FROM tickets WHERE id = ?').get(String(row.ticket_id)) as
+          | { company: string; subject: string; product_area: string }
+          | undefined;
+        const patternSummary = invData?.likelyCause || ticketRow?.subject || String(row.target_summary);
+        const remSummary = payload.remediationPlan
+          ? `${payload.remediationPlan.proposedChange} | Verified: ${postVerification?.summary || 'Passed'} | Evidence: ${(invData?.evidenceCitations || []).slice(0, 3).join(', ') || 'Lab telemetry'}`
+          : invData?.recommendedResolution || 'Verified resolution';
+        db.prepare(`DELETE FROM memory_store WHERE ticket_id = ?`).run(String(row.ticket_id));
         db.prepare(
-          `UPDATE memory_store SET verified_by_human = 1, memory_type = 'resolved_pattern' WHERE ticket_id = ?`
-        ).run(String(row.ticket_id));
+          `INSERT INTO memory_store (id, memory_type, ticket_id, company, product_area, pattern_summary, resolution_summary, confidence, verified_by_human, created_at)
+           VALUES (?, 'resolved_pattern', ?, ?, ?, ?, ?, ?, 1, ?)`
+        ).run(
+          `MEM-${Date.now()}`,
+          String(row.ticket_id),
+          ticketRow?.company || 'PlatformSRE',
+          ticketRow?.product_area || 'payments',
+          patternSummary.slice(0, 240),
+          remSummary.slice(0, 420),
+          invData?.confidence ?? 0.9,
+          execAt
+        );
       }
 
       db.exec('COMMIT');
 
-      logAudit(
-        reviewer.email,
-        finalApprovalStatus === 'failed' ? 'remediation_failed_post_check' : 'approval_granted_and_executed',
-        id,
-        {
-          ticketId: row.ticket_id,
-          outboxId,
-          finalApprovalStatus,
-          newTicketStatus: finalTicketStatus,
-          remediationResolved: postVerification?.resolved ?? null,
-          snapshotId: postVerification?.snapshotId ?? null,
-          reviewerId: reviewer.id,
-          reviewerName: reviewer.name,
-        }
-      );
+      const statusStr: string = finalApprovalStatus;
+      const auditAction =
+        statusStr === 'rolled_back'
+          ? 'remediation_failed_and_rolled_back'
+          : statusStr === 'rollback_failed'
+          ? 'remediation_and_rollback_failed'
+          : statusStr === 'failed'
+          ? 'remediation_failed_post_check'
+          : 'approval_granted_and_executed';
 
-      if (finalApprovalStatus === 'failed') {
+      logAudit(reviewer.email, auditAction, id, {
+        ticketId: row.ticket_id,
+        outboxId,
+        finalApprovalStatus,
+        newTicketStatus: finalTicketStatus,
+        remediationResolved: postVerification?.resolved ?? null,
+        rollbackVerified: postVerification?.rollbackVerified ?? null,
+        snapshotId: postVerification?.snapshotId ?? null,
+        reviewerId: reviewer.id,
+        reviewerName: reviewer.name,
+      });
+
+      if (statusStr === 'failed' || statusStr === 'rolled_back' || statusStr === 'rollback_failed') {
         res.status(422).json({
           ok: false,
           error: postVerification?.summary || 'Remediation failed post-change verification.',
@@ -756,10 +819,9 @@ apiRouter.post('/approvals/:id/approve', requireReviewerAuth, (req: Authenticate
     }
   } catch (err) {
     db.prepare(`UPDATE approvals SET status = 'failed' WHERE id = ? AND status = 'executing'`).run(id);
-    logAudit(reviewer.email, 'approval_execution_error', id, {
-      error: err instanceof Error ? err.message : String(err),
-    });
-    res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to execute approved action cleanly.' });
+    const cleanErr = sanitizeErrorForClient(err);
+    logAudit(reviewer.email, 'approval_execution_error', id, { error: cleanErr });
+    res.status(500).json({ error: cleanErr });
   }
 });
 
@@ -893,6 +955,8 @@ apiRouter.get('/memory', (_req: Request, res: Response) => {
       resolutionSummary: e.resolution_summary,
       confidence: e.confidence,
       verifiedByHuman: e.verified_by_human === 1,
+      outcomeStatus:
+        e.verified_by_human === 1 && e.memory_type === 'resolved_pattern' ? 'verified_resolved' : 'unverified',
       createdAt: e.created_at,
     })),
     preferences,
@@ -943,19 +1007,32 @@ apiRouter.get('/evaluations', (_req: Request, res: Response) => {
   const rows = db.prepare('SELECT * FROM evaluation_runs ORDER BY run_at DESC LIMIT 10').all() as Array<Record<string, unknown>>;
   res.json({
     runs: rows.map((r) => {
-      const metrics = JSON.parse(String(r.metrics_json || '{}'));
-      const cases = JSON.parse(String(r.cases_json || '[]')) as Array<{ durationMs?: number }>;
+      const parsed = JSON.parse(String(r.metrics_json || '{}')) as Record<string, unknown>;
+      const isEnvelope = typeof parsed.metrics === 'object' && parsed.metrics !== null;
+      const metrics = isEnvelope ? parsed.metrics : parsed;
+      const cases = JSON.parse(String(r.cases_json || '[]')) as Array<{ durationMs?: number; skipped?: boolean; caseId?: string }>;
+      const executedDurations = cases.filter((c) => !c.skipped);
       const avgDurationMs =
-        cases.length > 0 ? Math.round(cases.reduce((s, c) => s + Number(c.durationMs || 0), 0) / cases.length) : 0;
+        executedDurations.length > 0
+          ? Math.round(executedDurations.reduce((s, c) => s + Number(c.durationMs || 0), 0) / executedDurations.length)
+          : 0;
+      const skippedIds = isEnvelope && Array.isArray(parsed.skippedCaseIds)
+        ? parsed.skippedCaseIds
+        : cases.filter((c) => c.skipped && c.caseId).map((c) => c.caseId);
       return {
         id: r.id,
         runAt: r.run_at,
         totalCases: r.total_cases,
+        executedCases: isEnvelope ? Number(parsed.executedCases ?? executedDurations.length) : executedDurations.length,
+        skippedCases: isEnvelope ? Number(parsed.skippedCases ?? skippedIds.length) : skippedIds.length,
+        skippedCaseIds: skippedIds,
+        geminiConfigured: isEnvelope ? Boolean(parsed.geminiConfigured) : undefined,
         manualBaselineMinutes: baselineMinutes,
         avgDurationMs,
         disclaimer:
-          `Synthetic benchmark executed live against the controlled SQLite+Express Incident Lab and Gemini API. The ${baselineMinutes}-minute manual SRE baseline is an illustrative configurable reference, not a production SLA measurement.`,
+          `Synthetic benchmark executed live against the controlled SQLite+Express Incident Lab and Gemini API. Skipped live-LLM cases (when GEMINI_API_KEY is absent) are excluded from pass denominators. The ${baselineMinutes}-minute manual SRE baseline is an illustrative configurable reference, not a production SLA measurement.`,
         metrics,
+        metricBreakdowns: isEnvelope ? parsed.metricBreakdowns : undefined,
         cases,
       };
     }),
@@ -973,6 +1050,6 @@ apiRouter.post('/evaluations/run', async (req: Request, res: Response) => {
     const result = await runEvaluationSuite(cleanLimit);
     res.json(result);
   } catch (err) {
-    res.status(500).json({ error: err instanceof Error ? err.message : 'Evaluation run failed.' });
+    res.status(500).json({ error: sanitizeErrorForClient(err) });
   }
 });

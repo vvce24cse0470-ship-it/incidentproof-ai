@@ -460,6 +460,7 @@ export const WorkspaceView: React.FC<Props> = ({
               >
                 <option value="none">None (Normal)</option>
                 <option value="log_investigator">Fail log_investigator (503)</option>
+                <option value="tool_timeout">Timeout log_investigator (Deadline)</option>
                 <option value="service_health">Fail service_health (503)</option>
                 <option value="api_diagnostic">Fail api_diagnostic (503)</option>
                 <option value="db_diagnostic">Fail db_diagnostic (503)</option>
@@ -480,6 +481,8 @@ export const WorkspaceView: React.FC<Props> = ({
                 <option value="timeout">Timeout (AbortSignal)</option>
                 <option value="auth_error">Auth 403 Error</option>
                 <option value="invalid_model_output">Invalid JSON Output</option>
+                <option value="malformed_tool_call">Malformed Tool Call</option>
+                <option value="empty_response">Empty Model Response</option>
               </select>
             </div>
           </div>
@@ -567,7 +570,24 @@ export const WorkspaceView: React.FC<Props> = ({
 
       {/* Live Execution Plan & Tool Execution Timeline */}
       {(plan.length > 0 || traces.length > 0) && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+        <div className="space-y-4">
+          <div className="bg-[#0F172A] border border-slate-800 rounded-lg px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
+            <span className="text-slate-400">
+              Closed Loop: Observe → Hypothesize → Investigate → Correlate → Validate → Decide → Report
+            </span>
+            <div className="flex items-center gap-3">
+              {latestReport?.stopReason && (
+                <span className="text-sky-400">Stop: {latestReport.stopReason}</span>
+              )}
+              {latestReport?.contradictions && latestReport.contradictions.length > 0 && (
+                <span className="text-amber-300">
+                  {latestReport.contradictions.length} Contradiction{latestReport.contradictions.length === 1 ? '' : 's'} Investigated
+                </span>
+              )}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
           <div className="lg:col-span-5 bg-[#0F172A] border border-slate-800 rounded-lg p-5">
             <h2 className="text-base font-semibold text-slate-100 mb-4">{copy.workspace.executionPlan}</h2>
             <ol className="space-y-3">
@@ -715,6 +735,7 @@ export const WorkspaceView: React.FC<Props> = ({
                 );
               })}
             </div>
+          </div>
           </div>
         </div>
       )}

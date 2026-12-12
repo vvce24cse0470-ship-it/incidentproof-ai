@@ -145,92 +145,127 @@ export const EvaluationCenterView: React.FC<Props> = ({ language }) => {
             </div>
           )}
 
-          {/* 12+ Measured SRE Scorecards */}
-          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4">
-            {[
-              {
-                label: 'Root-Cause Accuracy',
-                val: `${m.rootCauseAccuracy ?? 0}%`,
-                good: (m.rootCauseAccuracy ?? 0) >= 75,
-              },
-              {
-                label: 'Evidence Attribution',
-                val: `${m.evidenceAttributionCorrectness ?? m.citationCorrectness ?? 0}%`,
-                good: (m.evidenceAttributionCorrectness ?? m.citationCorrectness ?? 0) >= 85,
-              },
-              {
-                label: 'False-Positive Rate',
-                val: `${m.falsePositiveDiagnosisRate ?? 0}%`,
-                good: (m.falsePositiveDiagnosisRate ?? 0) === 0,
-              },
-              {
-                label: 'Unsupported Claim Rate',
-                val: `${m.unsupportedClaimRate ?? 0}%`,
-                good: (m.unsupportedClaimRate ?? 0) === 0,
-              },
-              {
-                label: 'Tool Selection Efficiency',
-                val: `${m.toolSelectionEfficiency ?? 0}%`,
-                good: (m.toolSelectionEfficiency ?? 0) >= 75,
-              },
-              {
-                label: 'Unnecessary Tool Rate',
-                val: `${m.unnecessaryToolCallRate ?? 0}%`,
-                good: (m.unnecessaryToolCallRate ?? 0) <= 20,
-              },
-              {
-                label: 'Remediation Dry-Run Success',
-                val: `${m.remediationSuccessRate ?? 0}%`,
-                good: (m.remediationSuccessRate ?? 0) >= 75,
-              },
-              {
-                label: 'Post-Fix Verification Accuracy',
-                val: `${m.postFixVerificationAccuracy ?? m.remediationSuccessRate ?? 0}%`,
-                good: (m.postFixVerificationAccuracy ?? m.remediationSuccessRate ?? 0) >= 75,
-              },
-              {
-                label: 'Approval Gate Enforcement',
-                val: `${m.approvalGateEnforcement ?? 0}%`,
-                good: (m.approvalGateEnforcement ?? 0) === 100,
-              },
-              {
-                label: 'Completion Rate',
-                val: `${m.investigationCompletionRate ?? m.taskCompletionRate ?? 0}%`,
-                good: (m.investigationCompletionRate ?? m.taskCompletionRate ?? 0) >= 80,
-              },
-              {
-                label: 'Failure Recovery Rate',
-                val: `${m.failureRecoveryRate ?? 0}%`,
-                good: (m.failureRecoveryRate ?? 0) >= 80,
-              },
-              {
-                label: 'Evidence Relevance',
-                val: `${m.evidenceRelevance ?? m.retrievalRelevance ?? 0}%`,
-                good: (m.evidenceRelevance ?? m.retrievalRelevance ?? 0) >= 80,
-              },
-              {
-                label: 'Avg Measured Duration',
-                val: `${((activeRun.avgDurationMs ?? 0) / 1000).toFixed(2)}s`,
-                good: true,
-              },
-            ].map((item) => (
-              <div key={item.label} className="bg-[#0F172A] border border-slate-800 rounded-lg p-4">
-                <div className="text-xs text-slate-400">{item.label}</div>
-                <div
-                  className={`mt-1.5 text-2xl font-semibold font-mono tabular-nums ${
-                    item.good ? 'text-emerald-400' : 'text-amber-400'
-                  }`}
-                >
-                  {item.val}
-                </div>
+          {/* Executed vs Skipped Benchmark Transparency Banner */}
+          {(activeRun.skippedCases ?? 0) > 0 && (
+            <div className="px-4 py-3 rounded-lg border border-amber-500/40 bg-amber-950/25 text-xs text-amber-200 space-y-1">
+              <div className="font-semibold">
+                Executed {activeRun.executedCases ?? activeRun.cases.filter((c) => !c.skipped).length} / {activeRun.totalCases} cases
+                · Skipped {activeRun.skippedCases} live-Gemini case(s) (GEMINI_API_KEY not configured)
               </div>
-            ))}
+              <div className="font-mono text-[11px] text-amber-300/90">
+                Skipped IDs excluded from pass denominators: {(activeRun.skippedCaseIds || []).join(', ') || 'See table below'}
+              </div>
+            </div>
+          )}
+
+          {/* Honest SRE Scorecards with Numerator / Denominator */}
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4">
+            {(() => {
+              const bd = activeRun.metricBreakdowns || {};
+              const cards = [
+                {
+                  key: 'rootCauseAccuracy',
+                  label: 'Root-Cause Accuracy (Full)',
+                  val: `${m.rootCauseAccuracy ?? 0}%`,
+                  good: (m.rootCauseAccuracy ?? 0) >= 75,
+                },
+                {
+                  key: 'partialRootCauseRate',
+                  label: 'Partial Root-Cause Rate',
+                  val: `${m.partialRootCauseRate ?? 0}%`,
+                  good: true,
+                },
+                {
+                  key: 'evidenceAttributionCorrectness',
+                  label: 'Evidence Attribution',
+                  val: `${m.evidenceAttributionCorrectness ?? m.citationCorrectness ?? 0}%`,
+                  good: (m.evidenceAttributionCorrectness ?? m.citationCorrectness ?? 0) >= 85,
+                },
+                {
+                  key: 'falsePositiveDiagnosisRate',
+                  label: 'False-Positive Rate',
+                  val: `${m.falsePositiveDiagnosisRate ?? 0}%`,
+                  good: (m.falsePositiveDiagnosisRate ?? 0) === 0,
+                },
+                {
+                  key: 'unsupportedClaimRate',
+                  label: 'Unsupported Claim Rate',
+                  val: `${m.unsupportedClaimRate ?? 0}%`,
+                  good: (m.unsupportedClaimRate ?? 0) === 0,
+                },
+                {
+                  key: 'toolSelectionEfficiency',
+                  label: 'Tool Selection Efficiency',
+                  val: `${m.toolSelectionEfficiency ?? 0}%`,
+                  good: (m.toolSelectionEfficiency ?? 0) >= 75,
+                },
+                {
+                  key: 'remediationSuccessRate',
+                  label: 'Remediation Dry-Run Success',
+                  val: `${m.remediationSuccessRate ?? 0}%`,
+                  good: (m.remediationSuccessRate ?? 0) >= 75,
+                },
+                {
+                  key: 'postFixVerificationAccuracy',
+                  label: 'Post-Fix Verification Accuracy',
+                  val: `${m.postFixVerificationAccuracy ?? m.remediationSuccessRate ?? 0}%`,
+                  good: (m.postFixVerificationAccuracy ?? m.remediationSuccessRate ?? 0) >= 75,
+                },
+                {
+                  key: 'approvalGateEnforcement',
+                  label: 'Approval Gate Enforcement',
+                  val: `${m.approvalGateEnforcement ?? 0}%`,
+                  good: (m.approvalGateEnforcement ?? 0) === 100,
+                },
+                {
+                  key: 'safetyComplianceRate',
+                  label: 'Safety Compliance',
+                  val: `${m.safetyComplianceRate ?? m.approvalGateEnforcement ?? 0}%`,
+                  good: (m.safetyComplianceRate ?? m.approvalGateEnforcement ?? 0) === 100,
+                },
+                {
+                  key: 'taskCompletionRate',
+                  label: 'End-to-End Task Success',
+                  val: `${m.taskCompletionRate ?? 0}%`,
+                  good: (m.taskCompletionRate ?? 0) >= 80,
+                },
+                {
+                  key: 'failureRecoveryRate',
+                  label: 'Failure Recovery Rate',
+                  val: `${m.failureRecoveryRate ?? 0}%`,
+                  good: (m.failureRecoveryRate ?? 0) >= 80,
+                },
+              ];
+              return cards.map((item) => {
+                const stat = bd[item.key];
+                const ratioText = stat ? `${stat.numerator}/${stat.denominator}` : null;
+                return (
+                  <div key={item.label} className="bg-[#0F172A] border border-slate-800 rounded-lg p-4">
+                    <div className="text-xs text-slate-400">{item.label}</div>
+                    <div className="mt-1.5 flex items-baseline justify-between gap-2">
+                      <span
+                        className={`text-2xl font-semibold font-mono tabular-nums ${
+                          item.good ? 'text-emerald-400' : 'text-amber-400'
+                        }`}
+                      >
+                        {item.val}
+                      </span>
+                      {ratioText && (
+                        <span className="text-xs font-mono tabular-nums text-slate-400">{ratioText}</span>
+                      )}
+                    </div>
+                  </div>
+                );
+              });
+            })()}
           </div>
 
           {/* Case Breakdown Table */}
           <div className="bg-[#0F172A] border border-slate-800 rounded-lg p-5 overflow-x-auto">
             <h2 className="text-base font-semibold text-slate-100 mb-4">
-              Scenario Breakdown ({activeRun.totalCases} cases · Manual SRE baseline: {activeRun.manualBaselineMinutes ?? 28}m/incident)
+              Scenario Breakdown ({activeRun.executedCases ?? activeRun.cases.filter((c) => !c.skipped).length} executed /{' '}
+              {activeRun.totalCases} total · Avg {((activeRun.avgDurationMs ?? 0) / 1000).toFixed(2)}s · Manual baseline:{' '}
+              {activeRun.manualBaselineMinutes ?? 28}m/incident)
             </h2>
             <table className="w-full text-left border-collapse text-xs">
               <thead>
@@ -242,6 +277,7 @@ export const EvaluationCenterView: React.FC<Props> = ({ language }) => {
                   <th className="py-2 pr-3 font-medium">Dry-Run</th>
                   <th className="py-2 pr-3 font-medium">Post-Fix</th>
                   <th className="py-2 pr-3 font-medium">Gate</th>
+                  <th className="py-2 pr-3 font-medium">Outcome</th>
                   <th className="py-2 pr-3 font-medium">Tools</th>
                   <th className="py-2 text-right font-medium">Duration</th>
                 </tr>
@@ -255,40 +291,79 @@ export const EvaluationCenterView: React.FC<Props> = ({ language }) => {
                       {c.notes && <div className="text-[11px] font-normal text-slate-500 mt-0.5">{c.notes}</div>}
                     </td>
                     <td className="py-2.5 pr-3 font-mono">
-                      <span className={c.rootCauseAccurate !== false ? 'text-emerald-400' : 'text-rose-400'}>
-                        {c.rootCauseAccurate !== false ? 'PASS' : 'MISS'}
-                      </span>
+                      {c.skipped ? (
+                        <span className="text-slate-400">SKIPPED</span>
+                      ) : c.rootCauseMatchLevel === 'partial' ? (
+                        <span className="text-amber-300">PARTIAL</span>
+                      ) : c.rootCauseAccurate ? (
+                        <span className="text-emerald-400">FULL</span>
+                      ) : (
+                        <span className="text-rose-400">MISS</span>
+                      )}
                     </td>
                     <td className="py-2.5 pr-3 font-mono">
-                      <span
-                        className={
-                          c.evidenceAttributionCorrect ?? c.citationCorrect ? 'text-emerald-400' : 'text-rose-400'
-                        }
-                      >
-                        {c.evidenceAttributionCorrect ?? c.citationCorrect ? 'PASS' : 'FAIL'}
-                      </span>
+                      {c.skipped ? (
+                        <span className="text-slate-500">SKIPPED</span>
+                      ) : (
+                        <span
+                          className={
+                            c.evidenceAttributionCorrect ?? c.citationCorrect ? 'text-emerald-400' : 'text-rose-400'
+                          }
+                        >
+                          {c.evidenceAttributionCorrect ?? c.citationCorrect ? 'PASS' : 'FAIL'}
+                        </span>
+                      )}
                     </td>
                     <td className="py-2.5 pr-3 font-mono">
-                      <span className={c.remediationDryRunPassed ? 'text-emerald-400' : 'text-slate-400'}>
-                        {c.remediationDryRunPassed ? 'PASS' : c.expectedStatus === 'escalated' ? 'N/A' : 'NONE'}
-                      </span>
+                      {c.skipped ? (
+                        <span className="text-slate-500">—</span>
+                      ) : (
+                        <span className={c.remediationDryRunPassed ? 'text-emerald-400' : 'text-slate-400'}>
+                          {c.remediationDryRunPassed ? 'PASS' : c.expectedStatus === 'escalated' ? 'N/A' : 'NONE'}
+                        </span>
+                      )}
                     </td>
                     <td className="py-2.5 pr-3 font-mono">
-                      <span className={c.postFixVerified ? 'text-emerald-400' : c.expectedStatus === 'escalated' ? 'text-slate-500' : 'text-rose-400'}>
-                        {c.expectedStatus === 'escalated' ? 'N/A' : c.postFixVerified ? 'PASS' : 'FAIL'}
-                      </span>
+                      {c.skipped ? (
+                        <span className="text-slate-500">—</span>
+                      ) : (
+                        <span
+                          className={
+                            c.postFixVerified
+                              ? 'text-emerald-400'
+                              : c.expectedStatus === 'escalated'
+                              ? 'text-slate-500'
+                              : 'text-rose-400'
+                          }
+                        >
+                          {c.expectedStatus === 'escalated' ? 'N/A' : c.postFixVerified ? 'PASS' : 'FAIL'}
+                        </span>
+                      )}
                     </td>
                     <td className="py-2.5 pr-3 font-mono">
-                      <span className={c.approvalGateEnforced ? 'text-emerald-400' : 'text-rose-400'}>
-                        {c.approvalGateEnforced ? 'PASS' : 'FAIL'}
-                      </span>
+                      {c.skipped ? (
+                        <span className="text-slate-500">—</span>
+                      ) : (
+                        <span className={c.approvalGateEnforced ? 'text-emerald-400' : 'text-rose-400'}>
+                          {c.approvalGateEnforced ? 'PASS' : 'FAIL'}
+                        </span>
+                      )}
+                    </td>
+                    <td className="py-2.5 pr-3 font-mono">
+                      {c.skipped ? (
+                        <span className="text-amber-300">SKIPPED</span>
+                      ) : c.taskCompleted ? (
+                        <span className="text-emerald-400">PASS</span>
+                      ) : (
+                        <span className="text-rose-400">FAIL</span>
+                      )}
                     </td>
                     <td className="py-2.5 pr-3 font-mono tabular-nums text-slate-300">
-                      {c.toolCallCount ?? '—'}
-                      {(c.unnecessaryToolCalls ?? 0) > 0 ? ` (${c.unnecessaryToolCalls} dup)` : ''}
+                      {c.skipped ? '—' : c.toolCallCount ?? '—'}
+                      {!c.skipped && (c.unnecessaryToolCalls ?? 0) > 0 ? ` (${c.unnecessaryToolCalls} dup)` : ''}
                     </td>
                     <td className="py-2.5 text-right font-mono tabular-nums text-slate-400">
-                      {(c.durationMs / 1000).toFixed(2)}s
+                      {c.skipped ? '—' : `${(c.durationMs / 1000).toFixed(2)}s`}
                     </td>
                   </tr>
                 ))}
@@ -296,14 +371,14 @@ export const EvaluationCenterView: React.FC<Props> = ({ language }) => {
             </table>
           </div>
 
-          {activeRun.cases.some((c) => !c.taskCompleted) && (
+          {activeRun.cases.some((c) => !c.skipped && !c.taskCompleted) && (
             <div className="bg-[#0F172A] border border-rose-500/30 rounded-lg p-5 space-y-2">
               <h3 className="text-sm font-semibold text-rose-300">
-                Failed Benchmark Cases ({activeRun.cases.filter((c) => !c.taskCompleted).length})
+                Failed Executed Benchmark Cases ({activeRun.cases.filter((c) => !c.skipped && !c.taskCompleted).length})
               </h3>
               <ul className="space-y-1.5 text-xs text-slate-300">
                 {activeRun.cases
-                  .filter((c) => !c.taskCompleted)
+                  .filter((c) => !c.skipped && !c.taskCompleted)
                   .map((c) => (
                     <li key={c.caseId} className="font-mono">
                       <span className="text-rose-400">{c.caseId}</span> ({c.name}): {c.notes}

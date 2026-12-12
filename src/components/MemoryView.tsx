@@ -163,7 +163,7 @@ export const MemoryView: React.FC<Props> = ({ language, onLanguageChange, onRefr
           <div>
             <h2 className="text-base font-semibold text-slate-100">Stored Investigation Memory ({entries.length})</h2>
             <p className="text-xs text-slate-400 mt-0.5">
-              AI root-cause findings remain labeled unverified until approved and confirmed by live remediation verification.
+              Strict Verified-Memory Policy: ONLY patterns labeled VERIFIED RESOLVED (human-approved + post-fix verified) guide future agent runs. Failed or unverified patterns are excluded from agent context.
             </p>
           </div>
           <button
@@ -177,7 +177,7 @@ export const MemoryView: React.FC<Props> = ({ language, onLanguageChange, onRefr
         </div>
 
         {entries.length === 0 ? (
-          <p className="text-sm text-slate-400">No session memory entries stored yet.</p>
+          <p className="text-sm text-slate-400">No verified remediation memory entries stored yet.</p>
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse text-xs">
@@ -186,28 +186,31 @@ export const MemoryView: React.FC<Props> = ({ language, onLanguageChange, onRefr
                   <th className="py-2 pr-3 font-medium">Incident</th>
                   <th className="py-2 pr-3 font-medium">Domain / Service</th>
                   <th className="py-2 pr-3 font-medium">Pattern Summary</th>
-                  <th className="py-2 pr-3 font-medium">Verification State</th>
+                  <th className="py-2 pr-3 font-medium">Outcome & Verification State</th>
                   <th className="py-2 text-right font-medium">Confidence</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/60">
-                {entries.map((m) => (
-                  <tr key={m.id}>
-                    <td className="py-2.5 pr-3 font-mono text-sky-400 whitespace-nowrap">{m.ticketId}</td>
-                    <td className="py-2.5 pr-3 text-slate-300 whitespace-nowrap">
-                      {m.company} · {m.productArea}
-                    </td>
-                    <td className="py-2.5 pr-3 text-slate-300 max-w-md">{m.patternSummary}</td>
-                    <td className="py-2.5 pr-3 font-medium whitespace-nowrap">
-                      <span className={m.verifiedByHuman ? 'text-emerald-400' : 'text-amber-400'}>
-                        {m.verifiedByHuman ? 'Human Verified' : 'Unverified AI Pattern'}
-                      </span>
-                    </td>
-                    <td className="py-2.5 text-right font-mono tabular-nums text-slate-300">
-                      {Math.round(m.confidence * 100)}%
-                    </td>
-                  </tr>
-                ))}
+                {entries.map((m) => {
+                  const isVerified = m.outcomeStatus === 'verified_resolved' || (m.verifiedByHuman && m.memoryType === 'resolved_pattern');
+                  return (
+                    <tr key={m.id}>
+                      <td className="py-2.5 pr-3 font-mono text-sky-400 whitespace-nowrap">{m.ticketId}</td>
+                      <td className="py-2.5 pr-3 text-slate-300 whitespace-nowrap">
+                        {m.company} · {m.productArea}
+                      </td>
+                      <td className="py-2.5 pr-3 text-slate-300 max-w-md">{m.patternSummary}</td>
+                      <td className="py-2.5 pr-3 font-mono whitespace-nowrap">
+                        <span className={isVerified ? 'text-emerald-400' : 'text-amber-400'}>
+                          {isVerified ? 'VERIFIED RESOLVED' : 'UNVERIFIED (EXCLUDED)'}
+                        </span>
+                      </td>
+                      <td className="py-2.5 text-right font-mono tabular-nums text-slate-300">
+                        {Math.round(m.confidence * 100)}%
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>

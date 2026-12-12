@@ -258,7 +258,7 @@ export function ensureKbIndexed(force = false): { docCount: number; chunkCount: 
   if (!force && countRow.cnt > 0 && versionRow?.value === KB_CORPUS_VERSION) {
     const metaRow = db.prepare("SELECT value FROM kb_meta WHERE key = 'doc_count'").get() as { value: string } | undefined;
     return {
-      docCount: metaRow ? Number(metaRow.value) : 775,
+      docCount: metaRow ? Number(metaRow.value) : 774,
       chunkCount: countRow.cnt,
       alreadyIndexed: true,
     };

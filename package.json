@@ -7,8 +7,8 @@
   "scripts": {
     "dev": "tsx server.ts",
     "build": "vite build",
-    "start": "NODE_ENV=production tsx server.ts",
-    "start:win": "cmd /c \"set NODE_ENV=production&& npx tsx server.ts\"",
+    "start": "node --input-type=module -e \"import { spawnSync } from 'node:child_process'; process.env.NODE_ENV = 'production'; const r = spawnSync(process.execPath, ['--import', 'tsx', 'server.ts'], { stdio: 'inherit', env: process.env }); process.exit(r.status ?? 1);\"",
+    "start:win": "node --input-type=module -e \"import { spawnSync } from 'node:child_process'; process.env.NODE_ENV = 'production'; const r = spawnSync(process.execPath, ['--import', 'tsx', 'server.ts'], { stdio: 'inherit', env: process.env }); process.exit(r.status ?? 1);\"",
     "preview": "vite preview",
     "clean": "node -e \"const fs=require('fs'); for (const p of ['dist','server.js']) fs.rmSync(p,{recursive:true,force:true});\"",
     "lint": "tsc --noEmit",

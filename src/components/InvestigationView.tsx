@@ -225,6 +225,7 @@ export const InvestigationView: React.FC<Props> = ({
             <span className={lc.color}>{lc.label}</span>
             {report.syntheticData && <span className="text-sky-400">[SYNTHETIC LAB]</span>}
             {report.errorCategory && <span className="text-rose-400">[{report.errorCategory}]</span>}
+            {report.stopReason && <span className="text-slate-400">[Stop: {report.stopReason}]</span>}
           </div>
           <h1 className="text-2xl font-semibold tracking-tight text-slate-100 mt-1">{report.originalSubject}</h1>
         </div>
@@ -300,8 +301,14 @@ export const InvestigationView: React.FC<Props> = ({
             <div className="text-[11px] font-mono text-slate-400">
               Before: HTTP {report.postVerification.beforeProbe.actualStatus} ({report.postVerification.beforeProbe.latencyMs}ms) →
               After: HTTP {report.postVerification.afterProbe.actualStatus} ({report.postVerification.afterProbe.latencyMs}ms) ·
+              {report.postVerification.checks ? ` ${report.postVerification.checks.filter((c) => c.passed).length}/${report.postVerification.checks.length} checks passed · ` : ' '}
               Approved by {report.postVerification.executedBy}
             </div>
+            {report.postVerification.autoRollbackAttempted && (
+              <div className="text-xs font-mono text-amber-300">
+                {report.postVerification.rollbackSummary}
+              </div>
+            )}
           </div>
           <button
             type="button"
@@ -414,6 +421,58 @@ export const InvestigationView: React.FC<Props> = ({
           </div>
         </div>
       </div>
+
+      {/* Telemetry Contradictions + Verified Historical Memory Matches */}
+      {((report.contradictions && report.contradictions.length > 0) ||
+        (report.memoryContextUsed && report.memoryContextUsed.length > 0)) && (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          {report.contradictions && report.contradictions.length > 0 && (
+            <div className="bg-[#0F172A] border border-amber-500/40 rounded-lg p-5 space-y-3">
+              <div className="flex items-center gap-2 text-amber-300 text-sm font-semibold">
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                <span>Detected Telemetry Contradictions ({report.contradictions.length})</span>
+              </div>
+              <div className="space-y-2.5 text-xs">
+                {report.contradictions.map((c) => (
+                  <div key={c.id} className="p-3 rounded bg-slate-950 border border-slate-800 space-y-1">
+                    <div className="flex items-center justify-between font-mono text-[11px]">
+                      <span className="text-amber-300">{c.id} · {c.topic}</span>
+                      <span className={c.resolutionStatus === 'investigated' ? 'text-emerald-400' : 'text-rose-400'}>
+                        {c.resolutionStatus.toUpperCase()}
+                      </span>
+                    </div>
+                    <div className="text-slate-300">Signal A: {c.observationA}</div>
+                    <div className="text-slate-300">Signal B: {c.observationB}</div>
+                    <div className="text-slate-400">{c.detail}</div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {report.memoryContextUsed && report.memoryContextUsed.length > 0 && (
+            <div className="bg-[#0F172A] border border-slate-800 rounded-lg p-5 space-y-3">
+              <div className="flex items-center gap-2 text-emerald-300 text-sm font-semibold">
+                <ShieldCheck className="w-4 h-4 shrink-0" />
+                <span>Verified Historical Memory Matches ({report.memoryContextUsed.length})</span>
+              </div>
+              <div className="space-y-2.5 text-xs">
+                {report.memoryContextUsed.map((mem) => (
+                  <div key={mem.ticketId} className="p-3 rounded bg-slate-950 border border-slate-800 space-y-1">
+                    <div className="flex items-center justify-between font-mono text-[11px]">
+                      <span className="text-sky-400">{mem.ticketId}</span>
+                      <span className="text-emerald-400">
+                        {Math.round(mem.similarityScore * 100)}% similarity · HUMAN VERIFIED
+                      </span>
+                    </div>
+                    <div className="text-slate-300">{mem.relevanceExplanation}</div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Service Dependency Topology SVG */}
       {labState && labState.snapshot.services.length > 0 && (
@@ -675,7 +734,15 @@ export const InvestigationView: React.FC<Props> = ({
                             onClick={() => setSelectedNode(n)}
                             className="cursor-pointer"
                           >
-                            <rect width="150" height="34" rx="5" fill="#0F172A" stroke={stroke} strokeWidth={isSel ? 2 : 1.2} />
+                            <rect
+                              width="150"
+                              height="34"
+                              rx="5"
+                              fill="#0F172A"
+                              stroke={stroke}
+                              strokeWidth={isSel ? 2 : 1.2}
+                              strokeDasharray={n.type === 'hypothesis' && n.status !== 'primary' ? '4 2' : undefined}
+                            />
                             <text x="8" y="13" fill="#94A3B8" fontSize="8.5" fontFamily="ui-monospace, monospace">
                               {(NODE_TYPE_LABELS[n.type] || n.type).slice(0, 22)}
                             </text>
@@ -1060,12 +1127,38 @@ export const InvestigationView: React.FC<Props> = ({
                 {filteredEvidence.map((ev) => (
                   <div key={ev.id} className="py-3 space-y-1">
                     <div className="flex items-center justify-between gap-2 text-xs">
-                      <span className="font-mono text-sky-400 truncate">{ev.sourceType}</span>
-                      {report.evidenceCitations.includes(ev.reference) && (
-                        <span className="inline-flex items-center gap-1 text-emerald-400 font-medium shrink-0">
-                          <CheckCircle2 className="w-3 h-3" /> Cited
-                        </span>
-                      )}
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className="font-mono text-sky-400 truncate">{ev.sourceType}</span>
+                        {ev.toolUsed && (
+                          <span className="font-mono text-[10px] text-slate-400 truncate">via {ev.toolUsed}</span>
+                        )}
+                        {ev.serviceOrComponent && (
+                          <span className="font-mono text-[10px] text-slate-300 truncate">[{ev.serviceOrComponent}]</span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        {ev.stance && (
+                          <span
+                            className={`font-mono text-[10px] uppercase ${
+                              ev.stance === 'supports'
+                                ? 'text-emerald-400'
+                                : ev.stance === 'contradicts'
+                                ? 'text-rose-400'
+                                : 'text-slate-400'
+                            }`}
+                          >
+                            {ev.stance}
+                          </span>
+                        )}
+                        {ev.succeeded === false && (
+                          <span className="font-mono text-[10px] text-rose-400">FAILED</span>
+                        )}
+                        {report.evidenceCitations.includes(ev.reference) && (
+                          <span className="inline-flex items-center gap-1 text-emerald-400 font-medium">
+                            <CheckCircle2 className="w-3 h-3" /> Cited
+                          </span>
+                        )}
+                      </div>
                     </div>
                     <div className="text-sm font-medium text-slate-200">{ev.title}</div>
                     <div className="text-[11px] font-mono text-slate-500 break-all">{ev.reference}</div>

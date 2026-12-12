@@ -119,7 +119,9 @@ export const ApprovalCenterView: React.FC<Props> = ({
         const pv = data.postVerification;
         if (pv) {
           setFeedback(
-            `REMEDIATION FAILED VERIFICATION (${resp.status}): ${pv.summary} Ticket escalated; snapshot ${pv.snapshotId} is ready for rollback.`
+            `REMEDIATION FAILED VERIFICATION (${resp.status}): ${pv.summary}${
+              pv.autoRollbackAttempted ? ` | ${pv.rollbackSummary}` : ''
+            }`
           );
         } else {
           setFeedback(`Action blocked by backend (${resp.status}): ${data.error}`);
@@ -497,10 +499,16 @@ export const ApprovalCenterView: React.FC<Props> = ({
                           const st = d.status;
                           const pvResolved = d.postVerification?.resolved;
                           const isVerified = st === 'verified' || (st === 'executed' && pvResolved === true);
-                          const isFailed = st === 'failed' || st === 'rejected' || pvResolved === false;
-                          const isPendingOrExp = st === 'pending' || st === 'expired';
+                          const isFailed =
+                            st === 'failed' ||
+                            st === 'rejected' ||
+                            st === 'rollback_failed' ||
+                            pvResolved === false;
+                          const isPendingOrExp = st === 'pending' || st === 'expired' || st === 'rolled_back';
                           const color = isVerified
                             ? 'text-emerald-400'
+                            : st === 'rolled_back'
+                            ? 'text-amber-300'
                             : isFailed
                             ? 'text-rose-400'
                             : isPendingOrExp
@@ -509,6 +517,10 @@ export const ApprovalCenterView: React.FC<Props> = ({
                           const label =
                             st === 'verified'
                               ? 'VERIFIED'
+                              : st === 'rolled_back'
+                              ? 'ROLLED BACK'
+                              : st === 'rollback_failed'
+                              ? 'ROLLBACK FAILED'
                               : st === 'failed'
                               ? 'FAILED'
                               : st === 'executing'
@@ -523,13 +535,27 @@ export const ApprovalCenterView: React.FC<Props> = ({
                           return <span className={color}>{label}</span>;
                         })()}
                       </td>
-                      <td className="py-2.5 pr-3 text-slate-300 max-w-xs">
+                      <td className="py-2.5 pr-3 text-slate-300 max-w-sm">
                         {pv ? (
-                          <div>
+                          <div className="space-y-1">
                             <div className={pv.resolved ? 'text-emerald-400 font-mono' : 'text-amber-400 font-mono'}>
                               HTTP {pv.beforeProbe.actualStatus} → HTTP {pv.afterProbe.actualStatus} (
-                              {pv.resolved ? 'VERIFIED HEALTHY' : 'PARTIAL'})
+                              {pv.resolved ? 'VERIFIED HEALTHY' : pv.rollbackVerified ? 'AUTO-ROLLED BACK' : 'FAILED'})
                             </div>
+                            {pv.checks && pv.checks.length > 0 && (
+                              <div className="space-y-0.5 text-[11px] font-mono">
+                                {pv.checks.map((chk, idx) => (
+                                  <div key={idx} className={chk.passed ? 'text-emerald-300/90' : 'text-rose-300'}>
+                                    [{chk.passed ? 'PASS' : 'FAIL'}] {chk.check} ({chk.service})
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                            {pv.autoRollbackAttempted && (
+                              <div className={`text-[11px] ${pv.rollbackVerified ? 'text-amber-300' : 'text-rose-400'}`}>
+                                {pv.rollbackSummary}
+                              </div>
+                            )}
                             <div className="text-[11px] text-slate-500">{pv.snapshotId}</div>
                           </div>
                         ) : (

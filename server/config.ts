@@ -40,6 +40,11 @@ export const GEMINI_MODEL = resolveGeminiModel();
 export const DEFAULT_MANUAL_BASELINE_MINUTES = Number(process.env.MANUAL_BASELINE_MINUTES || '28');
 export const APPROVAL_TTL_MINUTES = Number(process.env.APPROVAL_TTL_MINUTES || '30');
 export const INVESTIGATION_TIME_BUDGET_MS = 95_000;
+export const GEMINI_CALL_TIMEOUT_MS = 20_000;
+export const MAX_INVESTIGATION_STEPS = 7;
+export const MAX_TOOL_RETRIES = 1;
+export const MAX_GEMINI_RETRIES = 1;
+export const MAX_UNTRUSTED_INPUT_CHARS = 4000;
 
 // Retrieval parameters preserved from original code/config.py
 export const DEFAULT_TOP_K = 5;

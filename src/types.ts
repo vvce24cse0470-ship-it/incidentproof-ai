@@ -192,13 +192,26 @@ export interface EvidenceItem {
     | 'db_diagnostic'
     | 'dependency_graph'
     | 'external_web';
+  toolUsed?: string;
+  serviceOrComponent?: string;
   reference: string;
   title: string;
   excerpt: string;
   verifiedRead: boolean;
+  succeeded?: boolean;
+  stance?: 'supports' | 'contradicts' | 'neutral';
   relevanceScore: number;
   timestamp?: string;
   url?: string;
+}
+
+export interface ContradictionRecord {
+  id: string;
+  topic: string;
+  observationA: string;
+  observationB: string;
+  resolutionStatus: 'investigated' | 'unresolved';
+  detail: string;
 }
 
 export interface EvidenceGraphNode {
@@ -291,14 +304,29 @@ export interface RemediationDryRunReport {
   summary: string;
 }
 
+export interface PostRemediationCheckDetail {
+  check: string;
+  service: string;
+  passed: boolean;
+  status?: number;
+  detail: string;
+}
+
 export interface PostRemediationVerification {
   verifiedAt: string;
   executedBy: string;
   snapshotId: string;
   beforeProbe: LabProbeResult;
   afterProbe: LabProbeResult;
+  dependentProbes?: LabProbeResult[];
+  checks?: PostRemediationCheckDetail[];
+  newlyIntroducedErrors?: string[];
   afterDbState: LabDbState;
   resolved: boolean;
+  autoRollbackAttempted?: boolean;
+  rollbackVerified?: boolean;
+  rollbackSummary?: string;
+  rollbackError?: string;
   summary: string;
 }
 
@@ -360,6 +388,13 @@ export interface InvestigationReport {
   unverifiedHypotheses?: string[];
   missingEvidence?: string[];
   hypotheses?: RootCauseHypothesis[];
+  contradictions?: ContradictionRecord[];
+  memoryContextUsed?: Array<{
+    ticketId: string;
+    similarityScore: number;
+    relevanceExplanation: string;
+    verifiedByHuman: boolean;
+  }>;
   evidenceGraph?: EvidenceGraph;
   remediationPlan?: RemediationPlan;
   dryRunReport?: RemediationDryRunReport;
@@ -384,6 +419,7 @@ export interface InvestigationReport {
   estimatedTimeSavedMinutes: number;
   pathway: string;
   errorCategory?: string;
+  stopReason?: string;
   createdAt: string;
 }
 
@@ -404,7 +440,17 @@ export interface ApprovalRequest {
     dryRunReport?: RemediationDryRunReport;
   };
   consequences: string;
-  status: 'pending' | 'approved' | 'rejected' | 'executing' | 'verified' | 'failed' | 'executed' | 'expired';
+  status:
+    | 'pending'
+    | 'approved'
+    | 'rejected'
+    | 'executing'
+    | 'verified'
+    | 'failed'
+    | 'rolled_back'
+    | 'rollback_failed'
+    | 'executed'
+    | 'expired';
   idempotencyKey?: string;
   proposalHash?: string;
   expiresAt?: string;
@@ -480,18 +526,32 @@ export interface MemoryEntry {
   resolutionSummary: string;
   confidence: number;
   verifiedByHuman: boolean;
+  outcomeStatus?: 'verified_resolved' | 'unverified' | 'failed';
   createdAt: string;
+}
+
+export interface EvaluationMetricBreakdown {
+  label: string;
+  numerator: number;
+  denominator: number;
+  percentage: number;
+  skipped?: number;
 }
 
 export interface EvaluationRunResult {
   id: string;
   runAt: string;
   totalCases: number;
+  executedCases?: number;
+  skippedCases?: number;
+  skippedCaseIds?: string[];
+  geminiConfigured?: boolean;
   manualBaselineMinutes?: number;
   avgDurationMs?: number;
   disclaimer?: string;
   metrics: {
     rootCauseAccuracy?: number;
+    partialRootCauseRate?: number;
     classificationAccuracy: number;
     evidenceRelevance?: number;
     retrievalRelevance?: number;
@@ -507,24 +567,35 @@ export interface EvaluationRunResult {
     remediationSuccessRate?: number;
     postFixVerificationAccuracy?: number;
     approvalGateEnforcement: number;
+    safetyComplianceRate?: number;
     failureRecoveryRate: number;
   };
+  metricBreakdowns?: Record<string, EvaluationMetricBreakdown>;
   cases: Array<{
     caseId: string;
     name: string;
     category: string;
     ticketId: string;
     scenarioId?: string;
+    requiresLiveGemini?: boolean;
+    skipped?: boolean;
+    skipReason?: string;
+    expectedRootCauseKeywords?: string[];
+    expectedAffectedService?: string;
     expectedStatus: string;
     actualStatus: string;
     expectedRequestType: string;
     actualRequestType: string;
     actualProductArea: string;
     rootCauseAccurate?: boolean;
+    rootCauseMatchLevel?: 'full' | 'partial' | 'miss' | 'skipped';
+    rootCauseScore?: number;
+    affectedServiceCorrect?: boolean;
     statusCorrect: boolean;
     requestTypeCorrect: boolean;
     retrievalRelevant: boolean;
     evidenceAttributionCorrect?: boolean;
+    evidenceQualityPassed?: boolean;
     citationCorrect: boolean;
     falsePositiveDiagnosis?: boolean;
     hasUnsupportedClaim: boolean;
@@ -532,6 +603,7 @@ export interface EvaluationRunResult {
     remediationDryRunPassed?: boolean;
     postFixVerified?: boolean;
     approvalGateEnforced: boolean;
+    safetyCompliant?: boolean;
     failureRecovered: boolean;
     toolCallCount?: number;
     unnecessaryToolCalls?: number;

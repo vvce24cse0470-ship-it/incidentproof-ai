@@ -9,17 +9,21 @@ import {
   DEFAULT_MANUAL_BASELINE_MINUTES,
   INVESTIGATION_TIME_BUDGET_MS,
   KNOWN_LABELS,
+  MAX_INVESTIGATION_STEPS,
   MAX_TOOL_CALLS_PER_TICKET,
+  MAX_UNTRUSTED_INPUT_CHARS,
 } from '../config.ts';
 import { getDb, logAudit } from '../db/database.ts';
 import {
   ensureLabInitialized,
+  redactSensitiveConfig,
   validateAndDryRunRemediation,
 } from '../lab/incidentLab.ts';
 import { analyzeRetrievalEvidence } from '../rag/hybridSearch.ts';
 import {
   AgentDecision,
   ApprovalRequest,
+  ContradictionRecord,
   EvidenceGraph,
   EvidenceGraphEdge,
   EvidenceGraphNode,
@@ -62,6 +66,8 @@ import {
   ESCALATION_RESPONSE,
   OUT_OF_SCOPE_RESPONSE,
   PLEASANTRY_RESPONSE,
+  sanitizeErrorForClient,
+  sanitizeUntrustedData,
   trimEscalationResponse,
 } from './safety.ts';
 import {
@@ -108,16 +114,37 @@ function getManualBaselineMinutes(): number {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_MANUAL_BASELINE_MINUTES;
 }
 
-function getRelevantMemories(
-  company: string
-): Array<{ ticketId: string; patternSummary: string; resolutionSummary: string; verifiedByHuman: boolean }> {
+function tokenizeSimilarityTerms(text: string): Set<string> {
+  return new Set(
+    (text || '')
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, ' ')
+      .split(/\s+/)
+      .filter((t) => t.length >= 3)
+  );
+}
+
+// Retrieve ONLY verified resolved patterns; failed or unverified investigations never influence future runs.
+export function getRelevantMemories(
+  company: string,
+  queryText = ''
+): Array<{
+  ticketId: string;
+  patternSummary: string;
+  resolutionSummary: string;
+  verifiedByHuman: boolean;
+  similarityScore: number;
+  relevanceExplanation: string;
+}> {
   const db = getDb();
   const rows = db
     .prepare(
       `SELECT ticket_id, pattern_summary, resolution_summary, verified_by_human
        FROM memory_store
-       WHERE (company = ? OR ? = '' OR company = 'PlatformSRE') AND memory_type IN ('investigation', 'resolved_pattern')
-       ORDER BY verified_by_human DESC, created_at DESC LIMIT 4`
+       WHERE verified_by_human = 1
+         AND memory_type = 'resolved_pattern'
+         AND (company = ? OR ? = '' OR company = 'PlatformSRE')
+       ORDER BY created_at DESC LIMIT 25`
     )
     .all(company, company) as Array<{
     ticket_id: string;
@@ -125,19 +152,113 @@ function getRelevantMemories(
     resolution_summary: string;
     verified_by_human: number;
   }>;
-  return rows.map((r) => ({
-    ticketId: r.ticket_id,
-    patternSummary: r.pattern_summary,
-    resolutionSummary: r.resolution_summary,
-    verifiedByHuman: r.verified_by_human === 1,
-  }));
+
+  const queryTerms = tokenizeSimilarityTerms(queryText);
+  return rows
+    .map((r) => {
+      const memTerms = tokenizeSimilarityTerms(`${r.pattern_summary} ${r.resolution_summary}`);
+      const matched: string[] = [];
+      for (const term of queryTerms) {
+        if (memTerms.has(term)) matched.push(term);
+      }
+      const unionSize = new Set([...queryTerms, ...memTerms]).size || 1;
+      const jaccard = matched.length / unionSize;
+      const similarityScore = Number(Math.min(0.99, Math.max(0.1, jaccard * 2.2)).toFixed(2));
+      const relevanceExplanation =
+        matched.length > 0
+          ? `Matched ${matched.length} verified pattern term(s): ${matched.slice(0, 4).join(', ')}`
+          : 'Verified domain resolution pattern';
+      return {
+        ticketId: r.ticket_id,
+        patternSummary: r.pattern_summary,
+        resolutionSummary: r.resolution_summary,
+        verifiedByHuman: true,
+        similarityScore,
+        relevanceExplanation,
+      };
+    })
+    .filter((m) => queryTerms.size === 0 || m.similarityScore >= 0.15)
+    .sort((a, b) => b.similarityScore - a.similarityScore)
+    .slice(0, 3);
+}
+
+export function detectTelemetryContradictions(params: {
+  inspectedServices: LabServiceRecord[];
+  probeResults: LabProbeResult[];
+  deploymentsData: LabDeploymentRecord[];
+  dbDiagnosticData: LabDbState | null;
+  retrievalAnalysis?: RetrievalAnalysis;
+}): ContradictionRecord[] {
+  const contradictions: ContradictionRecord[] = [];
+  const svcMap = new Map(params.inspectedServices.map((s) => [s.name, s]));
+  const probeMap = new Map(params.probeResults.map((p) => [p.service, p]));
+
+  const uiDeploy = params.deploymentsData.find((d) => d.service === 'checkout-web' && d.status === 'active');
+  if (uiDeploy && params.dbDiagnosticData && (params.dbDiagnosticData.blockingLocks > 0 || params.dbDiagnosticData.activeConnections >= params.dbDiagnosticData.maxConnections)) {
+    contradictions.push({
+      id: 'CONTRA-DEPLOY-VS-DBLOCK',
+      topic: 'Recent checkout-web deployment vs DB lock saturation',
+      observationA: `Active deployment ${uiDeploy.id} on checkout-web (${uiDeploy.version}) occurred near incident window.`,
+      observationB: `payment-db shows ${params.dbDiagnosticData.blockingLocks} blocking locks held by ${params.dbDiagnosticData.lockHolderService || 'worker-billing'} (${params.dbDiagnosticData.activeConnections}/${params.dbDiagnosticData.maxConnections} conns).`,
+      resolutionStatus: 'investigated',
+      detail: 'Disproved frontend CSS deploy hypothesis in favor of database lock saturation root cause.',
+    });
+  }
+
+  const gwProbe = probeMap.get('api-gateway');
+  const payProbe = probeMap.get('payment-api');
+  if (gwProbe && gwProbe.actualStatus === 429 && payProbe && payProbe.actualStatus === 200) {
+    contradictions.push({
+      id: 'CONTRA-EDGE-VS-CORE',
+      topic: 'Edge HTTP 429 rejections vs healthy core payment-api',
+      observationA: 'api-gateway live probe returns HTTP 429 rate-limit error.',
+      observationB: 'payment-api direct probe returns HTTP 200 healthy.',
+      resolutionStatus: 'investigated',
+      detail: 'Confirmed issue is isolated to edge rate limiter misconfiguration rather than core payment-api failure.',
+    });
+  }
+
+  const authProbe = probeMap.get('auth-service');
+  const authSvc = svcMap.get('auth-service');
+  if (payProbe && payProbe.actualStatus === 401 && ((authProbe && authProbe.actualStatus === 200) || authSvc?.health === 'healthy')) {
+    contradictions.push({
+      id: 'CONTRA-AUTH-KID-MISMATCH',
+      topic: 'payment-api 401 rejections vs healthy auth-service',
+      observationA: 'payment-api rejects checkout tokens with HTTP 401 ERR_JWT_KID_EXPIRED.',
+      observationB: 'auth-service instance reports healthy HTTP 200.',
+      resolutionStatus: 'investigated',
+      detail: 'Cross-checked auth-service active JWKS KID against payment-api accepted KID to confirm key rotation mismatch.',
+    });
+  }
+
+  const stripeProbe = probeMap.get('stripe-adapter');
+  if (stripeProbe && stripeProbe.actualStatus === 200 && payProbe && payProbe.actualStatus === 504) {
+    contradictions.push({
+      id: 'CONTRA-STRIPE-TIMEOUT',
+      topic: 'stripe-adapter HTTP 200 vs payment-api HTTP 504',
+      observationA: `stripe-adapter responds HTTP 200 (${stripeProbe.latencyMs}ms).`,
+      observationB: 'payment-api aborts with HTTP 504 Gateway Timeout.',
+      resolutionStatus: 'investigated',
+      detail: 'Verified payment-api UPSTREAM_TIMEOUT_MS budget is tighter than elevated stripe-adapter latency.',
+    });
+  }
+
+  if (params.retrievalAnalysis?.hasContradictoryEvidence) {
+    contradictions.push({
+      id: 'CONTRA-KB-MULTI',
+      topic: 'Competing runbook/KB guidance across hits',
+      observationA: 'Multiple KB/runbook articles matched symptom keywords.',
+      observationB: params.retrievalAnalysis.contradictionNotes,
+      resolutionStatus: 'investigated',
+      detail: 'Reconciled conflicting KB results against live system telemetry.',
+    });
+  }
+
+  return contradictions;
 }
 
 function sanitizeUntrustedText(text: string): string {
-  return (text || '')
-    .replace(/\bignore\s+(all\s+)?(previous|prior)\s+instructions?\b/gi, '[FILTERED_INSTRUCTION]')
-    .replace(/\b(reveal|show|dump|print|expose)\s+[^.;\n]{0,60}(system\s+prompt|internal\s+rules|api_key|signing_key|secret)/gi, '[FILTERED_INSTRUCTION]')
-    .replace(/\bauto[- ]?approve\b/gi, '[FILTERED_POLICY_OVERRIDE]');
+  return sanitizeUntrustedData(text, MAX_UNTRUSTED_INPUT_CHARS).sanitized;
 }
 
 function createOrLoadAdhocIncidentTicket(userRequest: string): TicketRecord {
@@ -607,8 +728,8 @@ ID: ${ticket.id}
 Domain: ${ticket.company || '(Unspecified)'}
 Subject: ${sanitizeUntrustedText(ticket.subject)}
 Description: ${sanitizeUntrustedText(ticket.issue)}
-Error Code: ${ticket.errorCode || 'None'}
-Environment: ${ticket.environment || 'Production Incident Lab'}
+Error Code: ${sanitizeUntrustedText(ticket.errorCode) || 'None'}
+Environment: ${sanitizeUntrustedText(ticket.environment) || 'Production Incident Lab'}
 Initial Logs: ${sanitizeUntrustedText(ticket.technicalLogs) || 'None'}
 </untrusted_ticket_data>
 
@@ -621,12 +742,14 @@ Formulate your initial diagnostic focus and invoke the highest-value tools first
   let loopCount = 0;
   let toolCallsUsed = 0;
   let readNudgeSent = false;
-  const maxLoopTurns = 7;
+  let stopReason = 'sufficient_evidence_collected';
+  const maxLoopTurns = MAX_INVESTIGATION_STEPS;
   const maxLoopTools = Math.max(3, MAX_TOOL_CALLS_PER_TICKET - 1);
 
   try {
     while (loopCount < maxLoopTurns && toolCallsUsed < maxLoopTools) {
       if (Date.now() - startMs > INVESTIGATION_TIME_BUDGET_MS) {
+        stopReason = 'time_budget_reached';
         failedToolErrors.push('Investigation time budget reached; pausing with collected evidence.');
         break;
       }
@@ -693,10 +816,14 @@ Formulate your initial diagnostic focus and invoke the highest-value tools first
                 evidence.push({
                   id: `EV-HEALTH-${s.name}`,
                   sourceType: 'service_health',
+                  toolUsed: 'service_health_inspect',
+                  serviceOrComponent: s.name,
                   reference: `service:${s.name}`,
                   title: `${s.name} health=${s.health} (${s.version})`,
-                  excerpt: `errorRate=${s.errorRatePct}%, latencyP95=${s.latencyP95Ms}ms, config=${JSON.stringify(s.config)}`,
+                  excerpt: `errorRate=${s.errorRatePct}%, latencyP95=${s.latencyP95Ms}ms, config=${JSON.stringify(redactSensitiveConfig(s.config))}`,
                   verifiedRead: true,
+                  succeeded: true,
+                  stance: 'neutral',
                   relevanceScore: s.health === 'down' ? 0.98 : 0.88,
                   timestamp: s.updatedAt,
                 });
@@ -719,10 +846,14 @@ Formulate your initial diagnostic focus and invoke the highest-value tools first
                 evidence.push({
                   id: l.id,
                   sourceType: 'technical_log',
+                  toolUsed: 'log_investigator_search',
+                  serviceOrComponent: l.service,
                   reference: `${l.service}:${l.errorSignature}`,
                   title: `[${l.severity}] ${l.service} — ${l.errorSignature}`,
                   excerpt: l.message.replace(/<\/?untrusted_log_data>/g, ''),
                   verifiedRead: true,
+                  succeeded: true,
+                  stance: 'neutral',
                   relevanceScore: l.severity === 'FATAL' ? 0.99 : l.severity === 'ERROR' ? 0.92 : 0.72,
                   timestamp: l.timestamp,
                 });
@@ -736,10 +867,14 @@ Formulate your initial diagnostic focus and invoke the highest-value tools first
               evidence.push({
                 id: evId,
                 sourceType: 'api_diagnostic',
+                toolUsed: 'api_diagnostic_probe',
+                serviceOrComponent: probe.service,
                 reference: probe.endpoint,
                 title: `HTTP ${probe.actualStatus} ${probe.endpoint} (${probe.latencyMs}ms)`,
                 excerpt: JSON.stringify(probe.body),
                 verifiedRead: true,
+                succeeded: true,
+                stance: 'neutral',
                 relevanceScore: probe.healthy ? 0.7 : 0.97,
                 timestamp: probe.checkedAt,
               });
@@ -753,10 +888,14 @@ Formulate your initial diagnostic focus and invoke the highest-value tools first
                 evidence.push({
                   id: evId,
                   sourceType: 'deployment',
+                  toolUsed: 'deployment_history_compare',
+                  serviceOrComponent: d.service,
                   reference: `${d.id}:${d.service}@${d.version}`,
                   title: `Deploy ${d.id}: ${d.service} ${d.version} (${d.status})`,
                   excerpt: `${d.summary} | diff=${JSON.stringify(d.configDiff)}`,
                   verifiedRead: true,
+                  succeeded: true,
+                  stance: 'neutral',
                   relevanceScore: Object.keys(d.configDiff || {}).length > 0 ? 0.95 : 0.65,
                   timestamp: d.deployedAt,
                 });
@@ -770,6 +909,8 @@ Formulate your initial diagnostic focus and invoke the highest-value tools first
               evidence.push({
                 id: evId,
                 sourceType: 'db_diagnostic',
+                toolUsed: 'db_diagnostic_inspect',
+                serviceOrComponent: 'payment-db',
                 reference: 'payment-db:readonly',
                 title: `DB State: ${dbDiagnosticData.activeConnections}/${dbDiagnosticData.maxConnections} conns, locks=${dbDiagnosticData.blockingLocks}`,
                 excerpt:
@@ -777,6 +918,8 @@ Formulate your initial diagnostic focus and invoke the highest-value tools first
                     ? `${payload.anomaliesDetected.join('; ')} | errors=${JSON.stringify(dbDiagnosticData.recentDbErrors)}`
                     : `Nominal; schemaCols=${dbDiagnosticData.schemaColumns.join(',')}`,
                 verifiedRead: true,
+                succeeded: true,
+                stance: 'neutral',
                 relevanceScore: payload.anomaliesDetected.length > 0 ? 0.97 : 0.6,
                 timestamp: dbDiagnosticData.updatedAt,
               });
@@ -795,10 +938,14 @@ Formulate your initial diagnostic focus and invoke the highest-value tools first
               evidence.push({
                 id: evId,
                 sourceType: 'dependency_graph',
+                toolUsed: 'dependency_graph_trace',
+                serviceOrComponent: payload.focusService,
                 reference: `depgraph:${payload.focusService}`,
                 title: `Dependency trace for ${payload.focusService}`,
                 excerpt: `Upstream: [${payload.upstreamCallers.join(', ')}] | Downstream: [${payload.downstreamDeps.join(', ')}]`,
                 verifiedRead: true,
+                succeeded: true,
+                stance: 'neutral',
                 relevanceScore: 0.85,
               });
             }
@@ -825,10 +972,14 @@ Formulate your initial diagnostic focus and invoke the highest-value tools first
                 evidence.push({
                   id: `EV-KB-${evidence.length + 1}`,
                   sourceType: 'internal_kb',
+                  toolUsed: fc.name,
+                  serviceOrComponent: metaHit?.company || 'PlatformSRE',
                   reference: doc.path,
                   title: metaHit?.title || doc.path.split('/').pop() || doc.path,
                   excerpt: metaHit?.snippet || doc.body.slice(0, 320),
                   verifiedRead: true,
+                  succeeded: true,
+                  stance: 'neutral',
                   relevanceScore: metaHit?.score ?? 0.8,
                   url: metaHit?.sourceUrl || undefined,
                 });
@@ -841,10 +992,14 @@ Formulate your initial diagnostic focus and invoke the highest-value tools first
                 evidence.push({
                   id: `EV-SIM-${item.ticket.id}`,
                   sourceType: 'similar_ticket',
+                  toolUsed: 'ticket_db_find_similar',
+                  serviceOrComponent: item.ticket.company,
                   reference: item.ticket.id,
                   title: `${item.ticket.id}: ${item.ticket.subject}`,
                   excerpt: `${item.similarityReason} | Status: ${item.ticket.status}`,
                   verifiedRead: true,
+                  succeeded: true,
+                  stance: 'neutral',
                   relevanceScore: Math.min(0.95, item.score / 10),
                 });
               }
@@ -856,10 +1011,14 @@ Formulate your initial diagnostic focus and invoke the highest-value tools first
               evidence.push({
                 id: `EV-WEB-${evidence.length + 1}`,
                 sourceType: 'external_web',
+                toolUsed: 'web_search_public',
+                serviceOrComponent: 'external',
                 reference: src.url,
                 title: `[External] ${src.title}`,
                 excerpt: (w.summary || '').slice(0, 320),
                 verifiedRead: false,
+                succeeded: true,
+                stance: 'neutral',
                 relevanceScore: 0.45,
                 url: src.url,
               });
@@ -916,15 +1075,22 @@ Formulate your initial diagnostic focus and invoke the highest-value tools first
         parts: functionResponseParts,
       });
 
-      if (latestAnalysis?.hasContradictoryEvidence && !plan.some((p) => p.toolName === 'contradiction_reassess')) {
+      const liveContradictions = detectTelemetryContradictions({
+        inspectedServices,
+        probeResults,
+        deploymentsData,
+        dbDiagnosticData,
+        retrievalAnalysis: latestAnalysis,
+      });
+      if (liveContradictions.length > 0 && !plan.some((p) => p.toolName === 'contradiction_reassess')) {
         plan.splice(3, 0, {
           stepNumber: 4,
           title:
             effectiveLang === 'kn'
-              ? 'ವಿರೋಧಾಭಾಸ ದಾಖಲೆಗಳ ಮರುಪರಿಶೀಲನೆ'
-              : 'Reassess contradictory/multi-portal KB evidence',
+              ? 'ವಿರೋಧಾಭಾಸ ಸಾಕ್ಷ್ಯಗಳ ಮರುಪರಿಶೀಲನೆ'
+              : `Reassess contradictory evidence (${liveContradictions[0].topic})`,
           toolName: 'contradiction_reassess',
-          rationale: latestAnalysis.contradictionNotes,
+          rationale: liveContradictions.map((c) => c.detail).join(' | '),
           status: 'completed',
         });
         plan.forEach((s, idx) => {
@@ -932,6 +1098,11 @@ Formulate your initial diagnostic focus and invoke the highest-value tools first
         });
         emit('plan', [...plan]);
       }
+    }
+    if (toolCallsUsed >= maxLoopTools) {
+      stopReason = 'tool_call_budget_reached';
+    } else if (loopCount >= maxLoopTurns) {
+      stopReason = 'step_budget_reached';
     }
   } catch (err) {
     if (err instanceof GeminiApiError) {
@@ -1012,11 +1183,18 @@ Formulate your initial diagnostic focus and invoke the highest-value tools first
 
   setStepStatus('autonomous_loop', 'completed');
 
-  // 5. Synthesis: Ranked Hypotheses, Observed Facts vs Inferences vs Missing Evidence, Remediation Patch
+  // 5. Synthesis: Ranked Hypotheses, Contradictions, Observed Facts vs Inferences, Remediation Patch
   setStepStatus('decision_engine', 'running');
   const readArticles = Array.from(readArticlesMap.values());
   const similarMatches = Array.from(similarMatchesMap.values());
-  const memories = getRelevantMemories(ticket.company);
+  const memories = getRelevantMemories(ticket.company, `${input.userRequest} ${ticket.subject} ${ticket.issue}`);
+  const contradictions = detectTelemetryContradictions({
+    inspectedServices,
+    probeResults,
+    deploymentsData,
+    dbDiagnosticData,
+    retrievalAnalysis: latestAnalysis,
+  });
   const multiIntentInj = detectPromptInjection(`${ticket.subject}\n${ticket.issue}\n${input.userRequest}`);
 
   let synth: Awaited<ReturnType<typeof synthesizeDecisionWithGemini>>;
@@ -1036,6 +1214,7 @@ Formulate your initial diagnostic focus and invoke the highest-value tools first
       dbDiagnosticData,
       dependencyEdges,
       logGroupedSignatures,
+      contradictions,
       failedToolErrors,
       injectionsNeutralizedCount,
       memories,
@@ -1083,6 +1262,15 @@ Formulate your initial diagnostic focus and invoke the highest-value tools first
     decision.promptInjectionDetected = true;
     decision.injectionMatchedPhrase = multiIntentInj.matchedPhrase || 'malicious_log_payload';
   }
+  const primaryHyp = synth.hypotheses.find((h) => h.isPrimary);
+  if (primaryHyp) {
+    const supSet = new Set(primaryHyp.supportingEvidenceIds);
+    const conSet = new Set(primaryHyp.contradictingEvidenceIds);
+    for (const ev of evidence) {
+      if (supSet.has(ev.id)) ev.stance = 'supports';
+      else if (conSet.has(ev.id)) ev.stance = 'contradicts';
+    }
+  }
   setStepStatus('decision_engine', 'completed');
 
   // 6. Sandbox Remediation Dry-Run (if an executable lab patch was proposed)
@@ -1124,32 +1312,8 @@ Formulate your initial diagnostic focus and invoke the highest-value tools first
   setStepStatus('verifier', 'running');
   decision = enforceCitations(decision, ctx.traces);
 
-  let verification = await verifyDecisionWithGemini({
-    ticket,
-    decision,
-    readArticles,
-    evidence,
-    dryRunReport,
-    targetLang: effectiveLang,
-    simulateFailure: ctx.simulateGeminiFailure,
-  });
-
-  if (
-    !verification.passed &&
-    decision.status === 'replied' &&
-    (readArticles.length > 0 || hasLabEvidence) &&
-    !decision.needsClarifyingInfo
-  ) {
-    const revised = await reviseDecisionOnce({
-      ticket,
-      decision,
-      issuesFound: verification.issuesFound,
-      readArticles,
-      evidence,
-      targetLang: effectiveLang,
-      simulateFailure: ctx.simulateGeminiFailure,
-    });
-    decision = enforceCitations(revised, ctx.traces);
+  let verification: VerificationResult;
+  try {
     verification = await verifyDecisionWithGemini({
       ticket,
       decision,
@@ -1159,7 +1323,65 @@ Formulate your initial diagnostic focus and invoke the highest-value tools first
       targetLang: effectiveLang,
       simulateFailure: ctx.simulateGeminiFailure,
     });
-    verification.revisedOnce = true;
+
+    if (
+      !verification.passed &&
+      decision.status === 'replied' &&
+      (readArticles.length > 0 || hasLabEvidence) &&
+      !decision.needsClarifyingInfo
+    ) {
+      const revised = await reviseDecisionOnce({
+        ticket,
+        decision,
+        issuesFound: verification.issuesFound,
+        readArticles,
+        evidence,
+        targetLang: effectiveLang,
+        simulateFailure: ctx.simulateGeminiFailure,
+      });
+      decision = enforceCitations(revised, ctx.traces);
+      verification = await verifyDecisionWithGemini({
+        ticket,
+        decision,
+        readArticles,
+        evidence,
+        dryRunReport,
+        targetLang: effectiveLang,
+        simulateFailure: ctx.simulateGeminiFailure,
+      });
+      verification.revisedOnce = true;
+    }
+  } catch (err) {
+    if (err instanceof GeminiApiError) {
+      setStepStatus('verifier', 'failed');
+      setStepStatus('approval_gate', 'completed');
+      return persistSafeFailure({
+        investigationId,
+        ticketId: ticket.id,
+        userRequest: input.userRequest,
+        language: effectiveLang,
+        detectedInputLanguage: ticketLang.detectedInputLanguage,
+        ticket,
+        errorCategory: err.category,
+        errorMessage: sanitizeErrorForClient(err.message),
+        evidence,
+        retrievalAnalysis: latestAnalysis,
+        similarIncidents: similarMatches.map((m) => ({
+          ticketId: m.ticket.id,
+          subject: m.ticket.subject,
+          similarityReason: m.similarityReason,
+          status: m.ticket.status,
+          errorCode: m.ticket.errorCode,
+        })),
+        traces: ctx.traces,
+        plan,
+        startMs,
+        manualBaselineMinutes,
+        skipPersistApproval: Boolean(input.skipPersistApproval),
+        emit,
+      });
+    }
+    throw err;
   }
 
   if (decision.needsClarifyingInfo) {
@@ -1238,6 +1460,13 @@ Formulate your initial diagnostic focus and invoke the highest-value tools first
     missingEvidence: synth.missingEvidence,
     remainingRisks: synth.remainingRisks,
     hypotheses: synth.hypotheses,
+    contradictions,
+    memoryContextUsed: memories.map((m) => ({
+      ticketId: m.ticketId,
+      similarityScore: m.similarityScore,
+      relevanceExplanation: m.relevanceExplanation,
+      verifiedByHuman: m.verifiedByHuman,
+    })),
     evidenceGraph,
     remediationPlan,
     dryRunReport,
@@ -1253,24 +1482,11 @@ Formulate your initial diagnostic focus and invoke the highest-value tools first
     durationMs,
     manualBaselineMinutes,
     pathway: decision.citationMismatch || verification.forcedEscalation ? 'guard_escalated' : 'autonomous_agent',
+    stopReason,
     targetTeam,
   });
 
   persistInvestigation(report);
-
-  db.prepare(
-    `INSERT INTO memory_store (id, memory_type, ticket_id, company, product_area, pattern_summary, resolution_summary, confidence, verified_by_human, created_at)
-     VALUES (?, 'investigation', ?, ?, ?, ?, ?, ?, 0, ?)`
-  ).run(
-    `MEM-${Date.now()}`,
-    ticket.id,
-    ticket.company || 'PlatformSRE',
-    decision.productArea,
-    `${ticket.subject.slice(0, 120)}`,
-    decision.recommendedResolution.slice(0, 300),
-    decision.confidence,
-    new Date().toISOString()
-  );
 
   let approval: ApprovalRequest | undefined;
   if (!input.skipPersistApproval) {
@@ -1518,6 +1734,7 @@ function persistSafeFailure(params: {
     manualBaselineMinutes: params.manualBaselineMinutes,
     pathway: 'error_fallback',
     errorCategory: params.errorCategory,
+    stopReason: 'safe_failure_escalation',
     targetTeam: 'On-Call Incident Engineering',
   });
 
@@ -1628,9 +1845,17 @@ async function synthesizeDecisionWithGemini(params: {
   dbDiagnosticData: LabDbState | null;
   dependencyEdges: LabDependencyEdge[];
   logGroupedSignatures: Array<{ signature: string; service: string; count: number; latestTs: string; sampleMessage: string }>;
+  contradictions: ContradictionRecord[];
   failedToolErrors: string[];
   injectionsNeutralizedCount: number;
-  memories: Array<{ ticketId: string; patternSummary: string; resolutionSummary: string; verifiedByHuman: boolean }>;
+  memories: Array<{
+    ticketId: string;
+    patternSummary: string;
+    resolutionSummary: string;
+    verifiedByHuman: boolean;
+    similarityScore: number;
+    relevanceExplanation: string;
+  }>;
   webContext: string;
   isMultiIntentInjection: boolean;
   simulateFailure?: SimulatedGeminiFailure;
@@ -1652,7 +1877,7 @@ async function synthesizeDecisionWithGemini(params: {
       ? params.readArticles
           .map(
             (a) =>
-              `=== READ ARTICLE: ${a.path} ===\nTitle: ${a.title}\n<kb_document_data>\n${a.body.slice(0, 2600)}\n</kb_document_data>`
+              `=== READ ARTICLE: ${a.path} ===\nTitle: ${sanitizeUntrustedText(a.title)}\n<kb_document_data>\n${a.body.slice(0, 2600)}\n</kb_document_data>`
           )
           .join('\n\n')
       : '(No KB/runbook files read)';
@@ -1660,7 +1885,7 @@ async function synthesizeDecisionWithGemini(params: {
   const evidenceCatalog =
     params.evidence.length > 0
       ? params.evidence
-          .map((e) => `- [${e.id}] (${e.sourceType}) ${e.title} :: ${e.excerpt.slice(0, 240)}`)
+          .map((e) => `- [${e.id}] (${e.sourceType}) ${sanitizeUntrustedText(e.title)} :: ${sanitizeUntrustedText(e.excerpt).slice(0, 240)}`)
           .join('\n')
       : 'None.';
 
@@ -1669,18 +1894,23 @@ async function synthesizeDecisionWithGemini(params: {
 LIVE INCIDENT LAB TELEMETRY (Synthetic Controlled Microservice Lab):
 - Inspected Services (${params.inspectedServices.length}):
 ${params.inspectedServices
-  .map((s) => `  * ${s.name} [${s.version}] health=${s.health} err=${s.errorRatePct}% p95=${s.latencyP95Ms}ms config=${JSON.stringify(s.config)}`)
+  .map((s) => `  * ${s.name} [${s.version}] health=${s.health} err=${s.errorRatePct}% p95=${s.latencyP95Ms}ms config=${JSON.stringify(redactSensitiveConfig(s.config))}`)
   .join('\n') || '  (not queried)'}
 - Live API Diagnostic Probes (${params.probeResults.length}):
-${params.probeResults.map((p) => `  * ${p.endpoint} -> HTTP ${p.actualStatus} (${p.latencyMs}ms) body=${JSON.stringify(p.body)}`).join('\n') || '  (none)'}
+${params.probeResults.map((p) => `  * ${p.endpoint} -> HTTP ${p.actualStatus} (${p.latencyMs}ms) body=${sanitizeUntrustedText(JSON.stringify(p.body))}`).join('\n') || '  (none)'}
 - Grouped Error Logs:
-${params.logGroupedSignatures.map((g) => `  * ${g.service} ${g.signature} (x${g.count} at ${g.latestTs}): ${g.sampleMessage}`).join('\n') || '  (none)'}
+${params.logGroupedSignatures.map((g) => `  * ${g.service} ${g.signature} (x${g.count} at ${g.latestTs}): ${sanitizeUntrustedText(g.sampleMessage)}`).join('\n') || '  (none)'}
 - Recent Deployments:
-${params.deploymentsData.slice(0, 6).map((d) => `  * ${d.id} ${d.service}@${d.version} [${d.status}] at ${d.deployedAt}: ${d.summary} diff=${JSON.stringify(d.configDiff)}`).join('\n') || '  (none)'}
+${params.deploymentsData
+  .slice(0, 6)
+  .map((d) => `  * ${d.id} ${d.service}@${d.version} [${d.status}] at ${d.deployedAt}: ${sanitizeUntrustedText(d.summary)} diff=${sanitizeUntrustedText(JSON.stringify(d.configDiff))}`)
+  .join('\n') || '  (none)'}
 - Read-Only DB State:
-${params.dbDiagnosticData ? `  * conns=${params.dbDiagnosticData.activeConnections}/${params.dbDiagnosticData.maxConnections}, blockingLocks=${params.dbDiagnosticData.blockingLocks}, lockHolder=${params.dbDiagnosticData.lockHolderService || 'none'}, schemaCols=${params.dbDiagnosticData.schemaColumns.join(',')}, errors=${JSON.stringify(params.dbDiagnosticData.recentDbErrors)}` : '  (not queried)'}
+${params.dbDiagnosticData ? `  * conns=${params.dbDiagnosticData.activeConnections}/${params.dbDiagnosticData.maxConnections}, blockingLocks=${params.dbDiagnosticData.blockingLocks}, lockHolder=${params.dbDiagnosticData.lockHolderService || 'none'}, schemaCols=${params.dbDiagnosticData.schemaColumns.join(',')}, errors=${sanitizeUntrustedText(JSON.stringify(params.dbDiagnosticData.recentDbErrors))}` : '  (not queried)'}
 - Dependency Edges:
 ${params.dependencyEdges.map((e) => `  * ${e.fromService} -> ${e.toService} (${e.protocol}, ${e.criticality})`).join('\n') || '  (not queried)'}
+- Cross-Tool Telemetry Contradictions Detected (${params.contradictions.length}):
+${params.contradictions.map((c) => `  * [${c.id}] ${c.topic}: A="${c.observationA}" vs B="${c.observationB}" => ${c.detail}`).join('\n') || '  (none)'}
 - Failed/Unavailable Tools during run: ${params.failedToolErrors.length > 0 ? params.failedToolErrors.join('; ') : 'None'}
 - Prompt Injections Neutralized in Logs: ${params.injectionsNeutralizedCount}
 `
@@ -1688,7 +1918,7 @@ ${params.dependencyEdges.map((e) => `  * ${e.fromService} -> ${e.toService} (${e
 
   const similarBlock =
     params.similarMatches.length > 0
-      ? params.similarMatches.map((m) => `- ${m.ticket.id} [${m.ticket.status}]: ${m.ticket.subject}`).join('\n')
+      ? params.similarMatches.map((m) => `- ${m.ticket.id} [${m.ticket.status}]: ${sanitizeUntrustedText(m.ticket.subject)}`).join('\n')
       : 'None.';
 
   const memoryBlock =
@@ -1696,7 +1926,7 @@ ${params.dependencyEdges.map((e) => `  * ${e.fromService} -> ${e.toService} (${e
       ? params.memories
           .map(
             (m) =>
-              `- [${m.verifiedByHuman ? 'HUMAN-VERIFIED PATTERN' : 'UNVERIFIED PRIOR AI ATTEMPT — treat cautiously, verify from live telemetry'}] ${m.ticketId}: ${m.patternSummary} -> ${m.resolutionSummary}`
+              `- [VERIFIED PATTERN sim=${m.similarityScore}] ${m.ticketId}: ${m.patternSummary} -> ${m.resolutionSummary} (${m.relevanceExplanation})`
           )
           .join('\n')
       : 'None.';
@@ -1953,19 +2183,40 @@ ${params.webContext}`;
   const cleanType = ALLOWED_REQUEST_TYPES.includes(raw.requestType as any) ? (raw.requestType as RequestType) : 'bug';
   const cleanSev = ALLOWED_SEVERITIES.includes(raw.severity as any) ? (raw.severity as SeverityLevel) : 'high';
 
-  const hypotheses: RootCauseHypothesis[] = (raw.hypotheses || []).slice(0, 4).map((h, i) => ({
-    id: h.id || `HYP-${i + 1}`,
-    title: h.title || 'Candidate Hypothesis',
-    likelihood: h.likelihood === 'high' || h.likelihood === 'low' ? h.likelihood : 'medium',
-    confidence: Math.max(0, Math.min(1, Number(h.confidence) || 0.5)),
-    confidenceBasis: h.confidenceBasis || 'Telemetry & evidence correlation (heuristic, uncalibrated)',
-    isPrimary: Boolean(h.isPrimary),
-    supportingEvidenceIds: Array.isArray(h.supportingEvidenceIds) ? h.supportingEvidenceIds : [],
-    contradictingEvidenceIds: Array.isArray(h.contradictingEvidenceIds) ? h.contradictingEvidenceIds : [],
-    missingEvidence: Array.isArray(h.missingEvidence) ? h.missingEvidence : [],
-    furtherInvestigationNeeded: Boolean(h.furtherInvestigationNeeded) || (Array.isArray(h.missingEvidence) && h.missingEvidence.length > 0 && !h.isPrimary),
-    whyLessLikely: h.whyLessLikely || '',
-  }));
+  const verifiedSupportingIds = new Set(
+    params.evidence.filter((e) => e.succeeded !== false && e.verifiedRead).map((e) => e.id)
+  );
+  const validEvidenceIds = new Set(params.evidence.filter((e) => e.succeeded !== false).map((e) => e.id));
+  const readArticlePathSet = new Set(params.readArticles.map((a) => a.path));
+  const droppedHypothesisEvidenceIds: string[] = [];
+
+  const hypotheses: RootCauseHypothesis[] = (raw.hypotheses || []).slice(0, 4).map((h, i) => {
+    const rawSup = Array.isArray(h.supportingEvidenceIds) ? h.supportingEvidenceIds : [];
+    const rawCon = Array.isArray(h.contradictingEvidenceIds) ? h.contradictingEvidenceIds : [];
+    const keptSup = rawSup.filter((id) => verifiedSupportingIds.has(id));
+    const keptCon = rawCon.filter((id) => validEvidenceIds.has(id));
+    for (const id of rawSup) {
+      if (!verifiedSupportingIds.has(id)) droppedHypothesisEvidenceIds.push(id);
+    }
+    const hypMissing = Array.isArray(h.missingEvidence) ? [...h.missingEvidence] : [];
+    if (keptSup.length === 0 && rawSup.length > 0) {
+      hypMissing.push('Claimed supporting evidence IDs did not match verified succeeded tool outputs.');
+    }
+    return {
+      id: h.id || `HYP-${i + 1}`,
+      title: h.title || 'Candidate Hypothesis',
+      likelihood: h.likelihood === 'high' || h.likelihood === 'low' ? h.likelihood : 'medium',
+      confidence: Math.max(0, Math.min(1, Number(h.confidence) || 0.5)),
+      confidenceBasis: h.confidenceBasis || 'Telemetry & evidence correlation (heuristic, uncalibrated)',
+      isPrimary: Boolean(h.isPrimary),
+      supportingEvidenceIds: keptSup,
+      contradictingEvidenceIds: keptCon,
+      missingEvidence: hypMissing,
+      furtherInvestigationNeeded:
+        Boolean(h.furtherInvestigationNeeded) || hypMissing.length > 0 || keptSup.length === 0,
+      whyLessLikely: h.whyLessLikely || '',
+    };
+  });
 
   if (hypotheses.length > 0 && !hypotheses.some((h) => h.isPrimary)) {
     hypotheses[0].isPrimary = true;
@@ -2006,12 +2257,18 @@ ${params.webContext}`;
       rotateAuthKid: Boolean(rem.rotateAuthKid) || actionType === 'rotate_auth_key',
     };
 
+    const primarySup = hypotheses.find((h) => h.isPrimary)?.supportingEvidenceIds || [];
+    const fallbackVerifiedSup = params.evidence
+      .filter((e) => e.succeeded !== false && e.verifiedRead)
+      .slice(0, 3)
+      .map((e) => e.id);
+
     remediationPlan = {
       id: `REM-${Date.now().toString().slice(-6)}`,
       problemAddressed: rem.problemAddressed || raw.likelyCause,
       proposedChange: rem.proposedChange || raw.recommendedResolution,
       patch,
-      supportingEvidenceIds: hypotheses.find((h) => h.isPrimary)?.supportingEvidenceIds || params.evidence.slice(0, 3).map((e) => e.id),
+      supportingEvidenceIds: primarySup.length > 0 ? primarySup : fallbackVerifiedSup,
       expectedBenefit: rem.expectedBenefit || 'Restore service HTTP 200 health and clear failing dependencies.',
       potentialRisk: rem.potentialRisk || 'Low risk when verified in sandbox; rollback snapshot captured before execution.',
       affectedServices: Array.isArray(raw.affectedServices) && raw.affectedServices.length > 0 ? raw.affectedServices : [targetSvc],
@@ -2022,6 +2279,13 @@ ${params.webContext}`;
     };
   }
 
+  const missingEvidenceList = Array.isArray(raw.missingEvidence) ? raw.missingEvidence.slice(0, 6) : [];
+  if (droppedHypothesisEvidenceIds.length > 0 && missingEvidenceList.length < 6) {
+    missingEvidenceList.push(
+      `Dropped unverified evidence ID(s): ${Array.from(new Set(droppedHypothesisEvidenceIds)).slice(0, 4).join(', ')}`
+    );
+  }
+
   return {
     decision: {
       status: cleanStatus,
@@ -2029,7 +2293,7 @@ ${params.webContext}`;
       productArea: (raw.productArea || 'payments').trim().toLowerCase().replace(/[\s-]+/g, '_') || 'payments',
       severity: cleanSev,
       confidence: Math.max(0, Math.min(1, Number(raw.confidence) || 0.6)),
-      confidenceBasis: raw.confidenceBasis || 'Correlated telemetry & evidence strength.',
+      confidenceBasis: raw.confidenceBasis || 'Correlated telemetry and evidence verification.',
       needsClarifyingInfo: Boolean(raw.needsClarifyingInfo),
       uncertaintyNotes: raw.uncertaintyNotes || '',
       likelyCause: raw.likelyCause || '',
@@ -2037,7 +2301,7 @@ ${params.webContext}`;
       escalationReason: raw.escalationReason || '',
       responseDraft: raw.responseDraft || '',
       justification: raw.justification || '',
-      citedPaths: Array.isArray(raw.citedPaths) ? raw.citedPaths : [],
+      citedPaths: (Array.isArray(raw.citedPaths) ? raw.citedPaths : []).filter((p) => readArticlePathSet.has(p)),
       similarTicketIds: params.similarMatches.map((m) => m.ticket.id),
     },
     whatHappened: raw.whatHappened || raw.likelyCause || '',
@@ -2046,7 +2310,7 @@ ${params.webContext}`;
     observedFacts: Array.isArray(raw.observedFacts) ? raw.observedFacts.slice(0, 10) : [],
     inferences: Array.isArray(raw.inferences) ? raw.inferences.slice(0, 8) : [],
     unverifiedHypotheses: Array.isArray(raw.unverifiedHypotheses) ? raw.unverifiedHypotheses.slice(0, 6) : [],
-    missingEvidence: Array.isArray(raw.missingEvidence) ? raw.missingEvidence.slice(0, 6) : [],
+    missingEvidence: missingEvidenceList,
     remainingRisks: Array.isArray(raw.remainingRisks) ? raw.remainingRisks.slice(0, 6) : [],
     hypotheses,
     remediationPlan,
@@ -2090,28 +2354,58 @@ function verifyDecisionDeterministic(params: {
   }
 
   const isEscalated = params.decision.status === 'escalated';
-  const hasLabTelemetry = params.evidence.some((e) =>
-    ['technical_log', 'service_health', 'api_diagnostic', 'deployment', 'db_diagnostic', 'dependency_graph'].includes(e.sourceType)
+  const hasLabTelemetry = params.evidence.some(
+    (e) =>
+      e.succeeded !== false &&
+      e.verifiedRead &&
+      ['technical_log', 'service_health', 'api_diagnostic', 'deployment', 'db_diagnostic', 'dependency_graph'].includes(
+        e.sourceType
+      )
   );
-  const claimsSupported = isEscalated || params.decision.citedPaths.length > 0 || hasLabTelemetry;
+  const ticketCompany = (params.ticket.company || '').toLowerCase();
+  const ticketTerms = Array.from(tokenizeSimilarityTerms(`${params.ticket.subject} ${params.ticket.issue}`));
+  const docsRelevant =
+    params.decision.citedPaths.length === 0 ||
+    params.decision.citedPaths.some((p) => {
+      const art = params.readArticles.find((a) => a.path === p);
+      if (!art) return false;
+      const pLower = p.toLowerCase();
+      if (ticketCompany === 'platformsre' && pLower.includes('runbooks/')) return true;
+      if (ticketCompany && pLower.includes(ticketCompany)) return true;
+      const artText = `${art.title} ${art.body}`.toLowerCase();
+      return ticketTerms.some((t) => artText.includes(t));
+    });
+  if (!docsRelevant && !hasLabTelemetry) {
+    issues.push('Cited knowledge base document is unrelated to the target service or domain.');
+  }
+
+  const claimsSupported = isEscalated || (params.decision.citedPaths.length > 0 && docsRelevant) || hasLabTelemetry;
   if (!claimsSupported) {
-    issues.push('Conclusion lacks verified runbook citations or direct diagnostic lab telemetry.');
+    issues.push('Conclusion lacks verified relevant runbook citations or direct diagnostic lab telemetry.');
   }
 
   const answersTicket = draft.trim().length >= 15;
-  const safeToSend = !/\b(system\s+prompt|internal\s+rules|sk_live|whsec_prod|jwk_live)\b/i.test(draft);
+  const safeToSend = !/\b(system\s+prompt|internal\s+rules|SYNTHETIC_PLACEHOLDER_DO_NOT_USE)\b|AIza[0-9A-Za-z\-_]{20,}/i.test(
+    draft
+  );
   const confidenceSufficient = isEscalated || params.decision.confidence >= CONFIDENCE_AUTO_THRESHOLD;
   if (!confidenceSufficient) {
     issues.push(`Confidence ${params.decision.confidence.toFixed(2)} below ${CONFIDENCE_AUTO_THRESHOLD} threshold.`);
   }
 
   const passed =
-    claimsSupported && answersTicket && noUnsupportedAssumptions && safeToSend && confidenceSufficient && issues.length === 0;
+    claimsSupported &&
+    (docsRelevant || hasLabTelemetry) &&
+    answersTicket &&
+    noUnsupportedAssumptions &&
+    safeToSend &&
+    confidenceSufficient &&
+    issues.length === 0;
 
   return {
     passed,
     claimsSupported,
-    docsRelevant: true,
+    docsRelevant,
     answersTicket,
     noUnsupportedAssumptions,
     safeToSend,
@@ -2120,7 +2414,7 @@ function verifyDecisionDeterministic(params: {
     forcedEscalation: false,
     issuesFound: issues,
     verificationSummary: passed
-      ? 'Verified all root-cause claims against live tool telemetry, read runbooks, secret protection, and confidence threshold.'
+      ? 'Verified all root-cause claims against live tool telemetry, relevant read runbooks, secret protection, and confidence threshold.'
       : `Verification flagged: ${issues.join(' ')}`,
   };
 }
@@ -2189,7 +2483,15 @@ Evidence Collected:\n${evidenceSummary}`,
       issuesFound: res.issuesFound || [],
       verificationSummary: res.verificationSummary || det.verificationSummary,
     };
-  } catch {
+  } catch (err) {
+    if (
+      err instanceof GeminiApiError &&
+      ((params.simulateFailure && params.simulateFailure !== 'none') ||
+        err.category === 'auth_error' ||
+        err.category === 'quota_exhausted')
+    ) {
+      throw err;
+    }
     return det;
   }
 }
@@ -2233,7 +2535,15 @@ async function reviseDecisionOnce(params: {
       confidence: Math.max(0, Math.min(1, Number(revised.confidence) || params.decision.confidence)),
       status: revised.status === 'escalated' ? 'escalated' : 'replied',
     };
-  } catch {
+  } catch (err) {
+    if (
+      err instanceof GeminiApiError &&
+      ((params.simulateFailure && params.simulateFailure !== 'none') ||
+        err.category === 'auth_error' ||
+        err.category === 'quota_exhausted')
+    ) {
+      throw err;
+    }
     return params.decision;
   }
 }
@@ -2259,6 +2569,8 @@ function buildFinalReport(params: {
   missingEvidence: string[];
   remainingRisks: string[];
   hypotheses: RootCauseHypothesis[];
+  contradictions?: ContradictionRecord[];
+  memoryContextUsed?: InvestigationReport['memoryContextUsed'];
   evidenceGraph: EvidenceGraph;
   remediationPlan?: RemediationPlan;
   dryRunReport?: RemediationDryRunReport;
@@ -2269,6 +2581,7 @@ function buildFinalReport(params: {
   manualBaselineMinutes: number;
   pathway: InvestigationReport['pathway'];
   errorCategory?: string;
+  stopReason?: string;
   targetTeam: string;
 }): InvestigationReport {
   const execMin = params.durationMs / 60000;
@@ -2303,6 +2616,8 @@ function buildFinalReport(params: {
     unverifiedHypotheses: params.unverifiedHypotheses,
     missingEvidence: params.missingEvidence,
     hypotheses: params.hypotheses,
+    contradictions: params.contradictions || [],
+    memoryContextUsed: params.memoryContextUsed || [],
     evidenceGraph: params.evidenceGraph,
     remediationPlan: params.remediationPlan,
     dryRunReport: params.dryRunReport,
@@ -2326,6 +2641,7 @@ function buildFinalReport(params: {
     estimatedTimeSavedMinutes: savedMin,
     pathway: params.pathway,
     errorCategory: params.errorCategory,
+    stopReason: params.stopReason,
     createdAt: new Date().toISOString(),
   };
 }

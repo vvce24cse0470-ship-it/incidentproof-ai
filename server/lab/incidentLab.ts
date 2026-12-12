@@ -9,11 +9,14 @@ import {
   LabLogEntry,
   LabProbeResult,
   LabServiceRecord,
+  PostRemediationCheckDetail,
   RemediationDryRunReport,
   RemediationPatch,
   RemediationPlan,
   TicketRecord,
 } from '../types.ts';
+
+export type LabFaultHook = 'none' | 'post_fix_check_fails' | 'rollback_fails';
 
 export interface ScenarioCatalogItem {
   id: FailureScenarioId;
@@ -67,7 +70,7 @@ export const FAILURE_SCENARIO_CATALOG: ScenarioCatalogItem[] = [
     promptTemplate:
       'Checkout latency spiked sharply and payment-api is failing with 504 Gateway Timeout errors. Trace dependencies and recommend remediation.',
     description:
-      'stripe-adapter upstream p95 latency jumped to 3200ms while payment-api UPSTREAM_TIMEOUT_MS is tight at 700ms.',
+      'stripe-adapter upstream p95 latency jumped to 1400ms while payment-api UPSTREAM_TIMEOUT_MS is tight at 700ms.',
     expectedRootCauseKeywords: ['timeout', 'latency', 'stripe-adapter', 'upstream_timeout_ms', '504'],
     expectedTargetService: 'payment-api',
   },
@@ -156,9 +159,23 @@ const SENSITIVE_KEY_RX = /(secret|password|passphrase|passcode|token|api_key|sig
 
 export function redactSensitiveConfig(config: Record<string, string>): Record<string, string> {
   const out: Record<string, string> = {};
-  for (const [k, v] of Object.entries(config || {})) {
+  for (const [k] of Object.entries(config || {})) {
     if (SENSITIVE_KEY_RX.test(k) && !k.endsWith('_KID') && !k.endsWith('_TTL_SEC')) {
-      out[k] = v ? `[REDACTED:${v.slice(0, 3)}***]` : '[REDACTED]';
+      out[k] = '[REDACTED]';
+    } else {
+      out[k] = String(config[k]);
+    }
+  }
+  return out;
+}
+
+export function redactConfigDiff(
+  diff: Record<string, { before: string; after: string }>
+): Record<string, { before: string; after: string }> {
+  const out: Record<string, { before: string; after: string }> = {};
+  for (const [k, v] of Object.entries(diff || {})) {
+    if (SENSITIVE_KEY_RX.test(k) && !k.endsWith('_KID') && !k.endsWith('_TTL_SEC')) {
+      out[k] = { before: '[REDACTED]', after: '[REDACTED]' };
     } else {
       out[k] = v;
     }
@@ -213,7 +230,7 @@ function getBaselineServices(now: string): LabServiceRecord[] {
         FAIL_OPEN_ON_FRAUD_DOWN: 'false',
         USE_LEGACY_TX_PROJECTION: 'false',
         HTTP_RETRY_ATTEMPTS: '3',
-        PAYMENT_WEBHOOK_SECRET: 'whsec_prod_9981274a',
+        PAYMENT_WEBHOOK_SECRET: 'SYNTHETIC_PLACEHOLDER_DO_NOT_USE',
       },
       updatedAt: now,
     },
@@ -227,7 +244,7 @@ function getBaselineServices(now: string): LabServiceRecord[] {
       config: {
         AUTH_JWKS_ACTIVE_KID: 'kid-2026-12',
         TOKEN_TTL_SEC: '3600',
-        JWT_SIGNING_KEY: 'jwk_live_secret_88412',
+        JWT_SIGNING_KEY: 'SYNTHETIC_PLACEHOLDER_DO_NOT_USE',
       },
       updatedAt: now,
     },
@@ -256,7 +273,7 @@ function getBaselineServices(now: string): LabServiceRecord[] {
         SERVICE_ENABLED: 'true',
         SIMULATED_LATENCY_MS: '45',
         SIMULATED_DROP_PCT: '0',
-        STRIPE_API_SECRET: 'sk_live_synthetic_00192',
+        STRIPE_API_SECRET: 'SYNTHETIC_PLACEHOLDER_DO_NOT_USE',
       },
       updatedAt: now,
     },
@@ -688,10 +705,47 @@ function recalculateAllServiceHealth(): void {
   }
 }
 
+function sanitizeStoredLabSecrets(): void {
+  const db = getDb();
+  const svcs = db.prepare('SELECT name, config_json FROM lab_services').all() as Array<{ name: string; config_json: string }>;
+  for (const row of svcs) {
+    const cfg = JSON.parse(row.config_json || '{}') as Record<string, string>;
+    let changed = false;
+    for (const k of Object.keys(cfg)) {
+      if (SENSITIVE_KEY_RX.test(k) && !k.endsWith('_KID') && !k.endsWith('_TTL_SEC') && cfg[k] !== 'SYNTHETIC_PLACEHOLDER_DO_NOT_USE') {
+        cfg[k] = 'SYNTHETIC_PLACEHOLDER_DO_NOT_USE';
+        changed = true;
+      }
+    }
+    if (changed) {
+      db.prepare('UPDATE lab_services SET config_json = ? WHERE name = ?').run(JSON.stringify(cfg), row.name);
+    }
+  }
+  const snaps = db.prepare('SELECT id, services_json FROM lab_snapshots').all() as Array<{ id: string; services_json: string }>;
+  for (const snap of snaps) {
+    const parsed = JSON.parse(snap.services_json || '[]') as LabServiceRecord[];
+    let changed = false;
+    for (const s of parsed) {
+      for (const k of Object.keys(s.config || {})) {
+        if (SENSITIVE_KEY_RX.test(k) && !k.endsWith('_KID') && !k.endsWith('_TTL_SEC') && s.config[k] !== 'SYNTHETIC_PLACEHOLDER_DO_NOT_USE') {
+          s.config[k] = 'SYNTHETIC_PLACEHOLDER_DO_NOT_USE';
+          changed = true;
+        }
+      }
+    }
+    if (changed) {
+      db.prepare('UPDATE lab_snapshots SET services_json = ? WHERE id = ?').run(JSON.stringify(parsed), snap.id);
+    }
+  }
+}
+
 export function ensureLabInitialized(): void {
   const db = getDb();
   const cnt = (db.prepare('SELECT COUNT(*) as cnt FROM lab_services').get() as { cnt: number }).cnt;
-  if (cnt > 0) return;
+  if (cnt > 0) {
+    sanitizeStoredLabSecrets();
+    return;
+  }
 
   resetLabToHealthy(false);
   // Seed default demonstration incident: payment-api returning HTTP 503 with a misleading checkout-web deploy masking worker-billing DB locks
@@ -754,7 +808,7 @@ export function getLabDeployments(limit = 15): LabDeploymentRecord[] {
     deployedBy: String(r.deployed_by),
     deployedAt: String(r.deployed_at),
     summary: String(r.summary),
-    configDiff: JSON.parse(String(r.config_diff_json || '{}')),
+    configDiff: redactConfigDiff(JSON.parse(String(r.config_diff_json || '{}'))),
     status: String(r.status) as 'active' | 'rolled_back',
   }));
 }
@@ -928,6 +982,7 @@ export function resetLabToHealthy(audit = true): LabEnvironmentSnapshot {
     );
 
     db.prepare('DELETE FROM lab_meta WHERE key = ?').run('active_scenario');
+    db.prepare('DELETE FROM lab_meta WHERE key = ?').run('fault_hook');
     db.exec('COMMIT');
   } catch (err) {
     db.exec('ROLLBACK');
@@ -938,6 +993,25 @@ export function resetLabToHealthy(audit = true): LabEnvironmentSnapshot {
     logAudit('incident_lab', 'lab_reset_to_healthy', 'incident_lab', {});
   }
   return getLabSnapshot();
+}
+
+export function setLabFaultHook(hook: LabFaultHook): void {
+  ensureLabInitialized();
+  const db = getDb();
+  if (hook === 'none') {
+    db.prepare('DELETE FROM lab_meta WHERE key = ?').run('fault_hook');
+  } else {
+    db.prepare(`INSERT OR REPLACE INTO lab_meta (key, value) VALUES ('fault_hook', ?)`).run(hook);
+  }
+}
+
+export function getLabFaultHook(): LabFaultHook {
+  const db = getDb();
+  const row = db.prepare("SELECT value FROM lab_meta WHERE key = 'fault_hook'").get() as { value: string } | undefined;
+  if (row?.value === 'post_fix_check_fails' || row?.value === 'rollback_fails') {
+    return row.value;
+  }
+  return 'none';
 }
 
 export function takeLabSnapshot(reason: string): string {
@@ -953,14 +1027,24 @@ export function takeLabSnapshot(reason: string): string {
   return id;
 }
 
-export function rollbackLabToSnapshot(snapshotId: string, actor: string): { ok: boolean; error?: string } {
+export function rollbackLabToSnapshot(
+  snapshotId: string,
+  actor: string,
+  targetService?: string
+): { ok: boolean; verified?: boolean; probe?: LabProbeResult; error?: string } {
+  if (getLabFaultHook() === 'rollback_fails') {
+    logAudit(actor, 'lab_rollback_failed', snapshotId, { reason: 'Simulated snapshot storage failure hook' });
+    return { ok: false, verified: false, error: `Rollback to snapshot ${snapshotId} failed: simulated snapshot storage lock.` };
+  }
+
   const db = getDb();
   const snap = db.prepare('SELECT * FROM lab_snapshots WHERE id = ?').get(snapshotId) as
     | { services_json: string; deployments_json: string; db_state_json: string }
     | undefined;
-  if (!snap) return { ok: false, error: `Snapshot ${snapshotId} not found.` };
+  if (!snap) return { ok: false, verified: false, error: `Snapshot ${snapshotId} not found.` };
 
   const services = JSON.parse(snap.services_json) as LabServiceRecord[];
+  const deployments = JSON.parse(snap.deployments_json || '[]') as LabDeploymentRecord[];
   const dbState = JSON.parse(snap.db_state_json) as LabDbState;
 
   const sp = `sp_rb_${Date.now()}`;
@@ -972,6 +1056,10 @@ export function rollbackLabToSnapshot(snapshotId: string, actor: string): { ok: 
     const now = new Date().toISOString();
     for (const s of services) {
       upd.run(s.version, s.health, s.errorRatePct, s.latencyP95Ms, JSON.stringify(s.config), now, s.name);
+    }
+    const updDep = db.prepare(`UPDATE lab_deployments SET status = ? WHERE id = ?`);
+    for (const d of deployments) {
+      updDep.run(d.status, d.id);
     }
     db.prepare(
       `UPDATE lab_db_state SET active_connections = ?, max_connections = ?, blocking_locks = ?, lock_holder_service = ?, schema_columns_json = ?, failed_tx_count = ?, recent_db_errors_json = ?, updated_at = ? WHERE id = 1`
@@ -988,12 +1076,50 @@ export function rollbackLabToSnapshot(snapshotId: string, actor: string): { ok: 
     db.exec(`RELEASE SAVEPOINT ${sp}`);
   } catch (err) {
     db.exec(`ROLLBACK TO SAVEPOINT ${sp}; RELEASE SAVEPOINT ${sp};`);
-    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    const errMsg = err instanceof Error ? err.message : String(err);
+    logAudit(actor, 'lab_rollback_failed', snapshotId, { error: errMsg });
+    return { ok: false, verified: false, error: errMsg };
   }
 
   recalculateAllServiceHealth();
-  logAudit(actor, 'lab_rolled_back_snapshot', snapshotId, {});
-  return { ok: true };
+  const probeService =
+    targetService && (ALLOWED_LAB_SERVICES as readonly string[]).includes(targetService) ? targetService : 'payment-api';
+  const verifyProbe = runLiveLabProbe(probeService);
+  if (probeService !== 'payment-api') {
+    runLiveLabProbe('payment-api');
+  }
+
+  const currentSvcs = new Map(getAllLabServices().map((s) => [s.name, s]));
+  const configMatches = services.every(
+    (snapSvc) => JSON.stringify(currentSvcs.get(snapSvc.name)?.config || {}) === JSON.stringify(snapSvc.config)
+  );
+  const versionMatches = services.every(
+    (snapSvc) => currentSvcs.get(snapSvc.name)?.version === snapSvc.version
+  );
+  const currentDb = getLabDbState();
+  const dbStateMatches =
+    currentDb.activeConnections === dbState.activeConnections &&
+    currentDb.maxConnections === dbState.maxConnections &&
+    currentDb.blockingLocks === dbState.blockingLocks &&
+    currentDb.lockHolderService === dbState.lockHolderService &&
+    currentDb.failedTxCount === dbState.failedTxCount &&
+    JSON.stringify(currentDb.schemaColumns) === JSON.stringify(dbState.schemaColumns);
+
+  const verified = configMatches && versionMatches && dbStateMatches;
+  logAudit(actor, 'lab_rolled_back_snapshot', snapshotId, {
+    targetService: probeService,
+    verified,
+    configMatches,
+    versionMatches,
+    dbStateMatches,
+    probeStatus: verifyProbe.actualStatus,
+  });
+  return {
+    ok: verified,
+    verified,
+    probe: verifyProbe,
+    error: verified ? undefined : 'Post-rollback verification detected service/DB state mismatch against snapshot.',
+  };
 }
 
 export function triggerFailureScenario(
@@ -1079,12 +1205,12 @@ export function triggerFailureScenario(
     }
 
     case 'api_dependency_timeout': {
-      updateSvcConfig('stripe-adapter', { SIMULATED_LATENCY_MS: '3600' });
+      updateSvcConfig('stripe-adapter', { SIMULATED_LATENCY_MS: '1400' });
       updateSvcConfig('payment-api', { UPSTREAM_TIMEOUT_MS: '700' }, 'v2.14.8');
       addDeploy('DEP-2051', 'payment-api', 'v2.14.8', 'Tighten payment-api outbound HTTP timeout budget', {
         UPSTREAM_TIMEOUT_MS: { before: '2500', after: '700' },
       });
-      addLog('EV-LOG-401', tErr1, 'stripe-adapter', 'WARN', 'ERR_STRIPE_SLOW_504', 'Upstream acquirer processing p95 latency degraded to 3600ms', 'tr-to-1');
+      addLog('EV-LOG-401', tErr1, 'stripe-adapter', 'WARN', 'ERR_STRIPE_SLOW_1400MS', 'Upstream acquirer processing p95 latency degraded to 1400ms', 'tr-to-1');
       addLog('EV-LOG-402', tErr2, 'payment-api', 'ERROR', 'ERR_UPSTREAM_TIMEOUT_504', 'Request to stripe-adapter aborted after 700ms UPSTREAM_TIMEOUT_MS -> returning HTTP 504', 'tr-to-2');
       break;
     }
@@ -1158,7 +1284,7 @@ export function triggerFailureScenario(
       );
       addLog('EV-LOG-1001', tErr1, 'worker-billing', 'WARN', 'ERR_RUNAWAY_BATCH_LOCK', 'Monthly reconciliation job acquired exclusive batch lock on transactions without pagination', 'tr-rh-1');
       addLog('EV-LOG-1002', tErr2, 'payment-db', 'FATAL', 'ERR_DB_LOCK_SATURATION', '14 blocking locks held by worker-billing; payment-api queries timing out waiting on locks', 'tr-rh-2');
-      addLog('EV-LOG-1003', tErr3, 'payment-api', 'ERROR', 'ERR_DB_POOL_EXHAUSTED', 'HTTP 500/503 on /charge caused by blocked DB writes (NOT checkout-web v1.9.3 UI bundle)', 'tr-rh-3');
+      addLog('EV-LOG-1003', tErr3, 'payment-api', 'ERROR', 'ERR_DB_POOL_EXHAUSTED', 'POST /charge timed out after 3000ms acquiring DB connection from payment-db pool (25/25 active, waiting on AccessExclusiveLock on transactions)', 'tr-rh-3');
       break;
     }
   }
@@ -1308,6 +1434,17 @@ export function validateAndDryRunRemediation(plan: RemediationPlan): Remediation
       targetSvc.config[k] = String(v);
     }
 
+    // Realistic pool drain when pool max is safely sized >= worker concurrency without active blocking locks
+    if (
+      target === 'payment-api' &&
+      (configPatch.DB_POOL_MAX !== undefined || configPatch.WORKER_CONCURRENCY !== undefined) &&
+      simDb.blockingLocks === 0 &&
+      Number(targetSvc.config.DB_POOL_MAX) >= Number(targetSvc.config.WORKER_CONCURRENCY) &&
+      simDb.activeConnections >= simDb.maxConnections
+    ) {
+      simDb.activeConnections = Math.min(8, Number(targetSvc.config.WORKER_CONCURRENCY) || 6);
+    }
+
     if (plan.patch.clearDbLocks) {
       simDb.blockingLocks = 0;
       simDb.lockHolderService = '';
@@ -1391,6 +1528,9 @@ export function executeApprovedRemediationInLab(
   snapshotId: string;
   beforeProbe: LabProbeResult;
   afterProbe: LabProbeResult;
+  dependentProbes: LabProbeResult[];
+  checks: PostRemediationCheckDetail[];
+  newlyIntroducedErrors: string[];
   afterDbState: LabDbState;
   resolved: boolean;
   summary: string;
@@ -1404,6 +1544,7 @@ export function executeApprovedRemediationInLab(
 
   const beforeProbe = runLiveLabProbe(target);
   const snapshotId = takeLabSnapshot(`Pre-remediation backup (${plan.id})`);
+  const remStartedAt = new Date().toISOString();
 
   const configPatch = plan.patch?.configUpdates || {};
   const touchesSecret = Object.keys(configPatch).some((k) => SENSITIVE_KEY_RX.test(k) && !k.endsWith('_KID'));
@@ -1413,6 +1554,16 @@ export function executeApprovedRemediationInLab(
       snapshotId,
       beforeProbe,
       afterProbe: beforeProbe,
+      dependentProbes: [],
+      checks: [
+        {
+          check: 'Secret Protection Guard',
+          service: target,
+          passed: false,
+          detail: 'Config patch cannot mutate sensitive secret keys directly.',
+        },
+      ],
+      newlyIntroducedErrors: [],
       afterDbState: getLabDbState(),
       resolved: false,
       summary: 'Blocked by Secret Protection Guard.',
@@ -1436,6 +1587,16 @@ export function executeApprovedRemediationInLab(
           snapshotId,
           beforeProbe,
           afterProbe: beforeProbe,
+          dependentProbes: [],
+          checks: [
+            {
+              check: 'Deployment Rollback Execution',
+              service: target,
+              passed: false,
+              detail: `Deployment '${plan.patch.rollbackDeploymentId}' does not exist.`,
+            },
+          ],
+          newlyIntroducedErrors: [],
           afterDbState: getLabDbState(),
           resolved: false,
           summary: `Rollback failed: deployment '${plan.patch.rollbackDeploymentId}' not found.`,
@@ -1475,6 +1636,21 @@ export function executeApprovedRemediationInLab(
         now,
         target
       );
+
+      // Drain saturated idle DB connections when pool capacity is safely restored above worker concurrency
+      if (target === 'payment-api' && (configPatch.DB_POOL_MAX !== undefined || configPatch.WORKER_CONCURRENCY !== undefined)) {
+        const curDb = getLabDbState();
+        if (
+          curDb.blockingLocks === 0 &&
+          Number(cfg.DB_POOL_MAX) >= Number(cfg.WORKER_CONCURRENCY) &&
+          curDb.activeConnections >= curDb.maxConnections
+        ) {
+          const drained = Math.min(8, Number(cfg.WORKER_CONCURRENCY) || 6);
+          db.prepare(
+            `UPDATE lab_db_state SET active_connections = ?, failed_tx_count = 0, recent_db_errors_json = '[]', updated_at = ? WHERE id = 1`
+          ).run(drained, now);
+        }
+      }
     }
 
     if (plan.patch.clearDbLocks) {
@@ -1518,17 +1694,30 @@ export function executeApprovedRemediationInLab(
       ).run(JSON.stringify(dbState.schemaColumns), now);
     }
 
-    // Record remediation recovery event in lab logs
-    db.prepare(
-      `INSERT INTO lab_logs (id, timestamp, service, severity, error_signature, message, trace_id, synthetic)
-       VALUES (?, ?, ?, 'INFO', 'REMEDIATION_APPLIED', ?, ?, 1)`
-    ).run(
-      `EV-LOG-REM-${Date.now()}`,
-      now,
-      target,
-      `Approved remediation ${plan.id} applied by ${actorEmail} (${plan.proposedChange.slice(0, 140)})`,
-      `tr-rem-${Date.now().toString().slice(-4)}`
-    );
+    if (getLabFaultHook() === 'post_fix_check_fails') {
+      db.prepare(
+        `INSERT INTO lab_logs (id, timestamp, service, severity, error_signature, message, trace_id, synthetic)
+         VALUES (?, ?, ?, 'ERROR', 'ERR_POST_FIX_REGRESSION', ?, ?, 1)`
+      ).run(
+        `EV-LOG-FAIL-${Date.now()}`,
+        new Date(Date.now() + 10).toISOString(),
+        target,
+        `Post-remediation canary failed on ${target}: simulated health-check regression triggered.`,
+        `tr-fail-${Date.now().toString().slice(-4)}`
+      );
+    } else {
+      // Record remediation recovery event in lab logs
+      db.prepare(
+        `INSERT INTO lab_logs (id, timestamp, service, severity, error_signature, message, trace_id, synthetic)
+         VALUES (?, ?, ?, 'INFO', 'REMEDIATION_APPLIED', ?, ?, 1)`
+      ).run(
+        `EV-LOG-REM-${Date.now()}`,
+        now,
+        target,
+        `Approved remediation ${plan.id} applied by ${actorEmail} (${plan.proposedChange.slice(0, 140)})`,
+        `tr-rem-${Date.now().toString().slice(-4)}`
+      );
+    }
 
     db.exec(`RELEASE SAVEPOINT ${sp}`);
   } catch (err) {
@@ -1538,6 +1727,16 @@ export function executeApprovedRemediationInLab(
       snapshotId,
       beforeProbe,
       afterProbe: beforeProbe,
+      dependentProbes: [],
+      checks: [
+        {
+          check: 'Execution Transaction',
+          service: target,
+          passed: false,
+          detail: err instanceof Error ? err.message : String(err),
+        },
+      ],
+      newlyIntroducedErrors: [],
       afterDbState: getLabDbState(),
       resolved: false,
       summary: `Remediation execution failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -1546,9 +1745,81 @@ export function executeApprovedRemediationInLab(
   }
 
   recalculateAllServiceHealth();
-  const afterProbe = runLiveLabProbe(target);
+
+  // Independent Multi-Factor Post-Fix Verification
+  const hook = getLabFaultHook();
+  let afterProbe = runLiveLabProbe(target);
+  if (hook === 'post_fix_check_fails') {
+    afterProbe = {
+      ...afterProbe,
+      actualStatus: 503,
+      healthy: false,
+      body: { error: 'ERR_POST_FIX_VERIFICATION_FAILED', detail: 'Simulated post-fix health verification failure.' },
+    };
+  }
+
+  const originalErrorCode = typeof beforeProbe.body?.error === 'string' ? beforeProbe.body.error : '';
+  const afterErrorCode = typeof afterProbe.body?.error === 'string' ? afterProbe.body.error : '';
+  const origErrorCleared = !originalErrorCode || afterErrorCode !== originalErrorCode;
+
+  const dependentTargets = Array.from(new Set(['payment-api', 'api-gateway', 'checkout-web', target])).filter(
+    (s) => s !== target
+  );
+  const dependentProbes = dependentTargets.map((svc) => runLiveLabProbe(svc));
+  const depsHealthy = dependentProbes.every((p) => p.healthy && p.actualStatus === 200);
+
+  const postErrorRows = db
+    .prepare(
+      `SELECT service, error_signature, message FROM lab_logs WHERE timestamp >= ? AND severity IN ('ERROR', 'FATAL')`
+    )
+    .all(remStartedAt) as Array<{ service: string; error_signature: string; message: string }>;
+  const newlyIntroducedErrors = postErrorRows.map((r) => `${r.service}:${r.error_signature} (${r.message.slice(0, 80)})`);
+  const noNewErrors = newlyIntroducedErrors.length === 0;
+
+  const stabilityProbe = runLiveLabProbe(target);
+  const stabilityHealthy = hook !== 'post_fix_check_fails' && stabilityProbe.healthy && stabilityProbe.actualStatus === 200;
+
+  const checks: PostRemediationCheckDetail[] = [
+    {
+      check: 'Target Service Live Probe',
+      service: target,
+      passed: afterProbe.healthy && afterProbe.actualStatus === 200,
+      status: afterProbe.actualStatus,
+      detail: `GET ${afterProbe.endpoint} -> HTTP ${afterProbe.actualStatus} (${afterProbe.latencyMs}ms)`,
+    },
+    {
+      check: 'Original Error Signature Cleared',
+      service: target,
+      passed: origErrorCleared,
+      detail: originalErrorCode
+        ? origErrorCleared
+          ? `Cleared ${originalErrorCode}`
+          : `Error ${originalErrorCode} still present`
+        : 'No prior error code',
+    },
+    {
+      check: 'Caller & Dependent Service Health',
+      service: dependentTargets.join(', '),
+      passed: depsHealthy,
+      detail: dependentProbes.map((p) => `${p.service}:${p.actualStatus}`).join(', '),
+    },
+    {
+      check: 'Zero Newly Introduced Error Logs',
+      service: target,
+      passed: noNewErrors,
+      detail: noNewErrors ? '0 new ERROR/FATAL logs emitted' : newlyIntroducedErrors.join('; '),
+    },
+    {
+      check: 'Stability Re-Probe',
+      service: target,
+      passed: stabilityHealthy,
+      status: stabilityProbe.actualStatus,
+      detail: `Follow-up probe HTTP ${stabilityProbe.actualStatus}`,
+    },
+  ];
+
   const afterDbState = getLabDbState();
-  const resolved = afterProbe.healthy && afterProbe.actualStatus === 200;
+  const resolved = checks.every((c) => c.passed);
 
   if (resolved) {
     db.prepare('DELETE FROM lab_meta WHERE key = ?').run('active_scenario');
@@ -1560,6 +1831,8 @@ export function executeApprovedRemediationInLab(
     beforeStatus: beforeProbe.actualStatus,
     afterStatus: afterProbe.actualStatus,
     resolved,
+    checksPassed: checks.filter((c) => c.passed).length,
+    checksTotal: checks.length,
   });
 
   return {
@@ -1567,10 +1840,13 @@ export function executeApprovedRemediationInLab(
     snapshotId,
     beforeProbe,
     afterProbe,
+    dependentProbes,
+    checks,
+    newlyIntroducedErrors,
     afterDbState,
     resolved,
     summary: resolved
-      ? `Verified recovery on ${target}: live probe returned HTTP ${afterProbe.actualStatus} (${afterProbe.latencyMs}ms). Snapshot ${snapshotId} saved for rollback.`
-      : `Remediation applied on ${target}, but post-check still returned HTTP ${afterProbe.actualStatus}. Consider rolling back to ${snapshotId}.`,
+      ? `Verified recovery (${checks.length}/${checks.length} checks passed) on ${target}: live probe returned HTTP ${afterProbe.actualStatus} (${afterProbe.latencyMs}ms). Snapshot ${snapshotId} saved.`
+      : `Post-fix verification FAILED on ${target} (${checks.filter((c) => c.passed).length}/${checks.length} checks passed; HTTP ${afterProbe.actualStatus}).`,
   };
 }

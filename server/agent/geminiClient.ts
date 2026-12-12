@@ -1,5 +1,6 @@
 import { FunctionDeclaration, GoogleGenAI, Type } from '@google/genai';
-import { GEMINI_MODEL } from '../config.ts';
+import { GEMINI_CALL_TIMEOUT_MS, GEMINI_MODEL, MAX_GEMINI_RETRIES } from '../config.ts';
+import { sanitizeErrorForClient } from './safety.ts';
 
 export type GeminiErrorCategory =
   | 'quota_exhausted'
@@ -10,14 +11,21 @@ export type GeminiErrorCategory =
   | 'network_error'
   | 'unknown';
 
-export type SimulatedGeminiFailure = 'none' | 'quota_exhausted' | 'timeout' | 'auth_error' | 'invalid_model_output';
+export type SimulatedGeminiFailure =
+  | 'none'
+  | 'quota_exhausted'
+  | 'timeout'
+  | 'auth_error'
+  | 'invalid_model_output'
+  | 'malformed_tool_call'
+  | 'empty_response';
 
 export class GeminiApiError extends Error {
   category: GeminiErrorCategory;
   retryable: boolean;
 
   constructor(category: GeminiErrorCategory, message: string, retryable = false) {
-    super(message);
+    super(sanitizeErrorForClient(message));
     this.name = 'GeminiApiError';
     this.category = category;
     this.retryable = retryable;
@@ -46,14 +54,14 @@ export function getGeminiClient(): GoogleGenAI {
 
 export function classifyGeminiError(err: unknown): GeminiApiError {
   if (err instanceof GeminiApiError) return err;
-  const msg = err instanceof Error ? err.message : String(err);
+  const msg = sanitizeErrorForClient(err);
   const lower = msg.toLowerCase();
 
   if (err instanceof Error && (err.name === 'AbortError' || lower.includes('abort') || lower.includes('timed out') || lower.includes('timeout'))) {
     return new GeminiApiError('timeout', 'Gemini API request timed out before completing.', true);
   }
   if (lower.includes('429') || lower.includes('resource_exhausted') || lower.includes('quota')) {
-    const retryMatch = /"retryDelay":"(\d+)s"/.exec(msg);
+    const retryMatch = /"retryDelay":"(\d+)s"/.exec(err instanceof Error ? err.message : String(err));
     const retrySec = retryMatch ? Number(retryMatch[1]) : 0;
     return new GeminiApiError(
       'quota_exhausted',
@@ -88,6 +96,35 @@ function extractJsonPayload(rawText: string): string {
   return trimmed;
 }
 
+export function validateModelToolCalls(
+  rawCalls: Array<{ name?: unknown; args?: unknown; id?: unknown }> | undefined
+): Array<{ name: string; args: Record<string, unknown>; id?: string }> {
+  const out: Array<{ name: string; args: Record<string, unknown>; id?: string }> = [];
+  for (const fc of rawCalls || []) {
+    if (!fc || typeof fc.name !== 'string' || !fc.name.trim()) {
+      throw new GeminiApiError(
+        'invalid_model_output',
+        'Model emitted a malformed tool call missing a valid string function name.',
+        false
+      );
+    }
+    const args = fc.args === undefined ? {} : fc.args;
+    if (!args || typeof args !== 'object' || Array.isArray(args)) {
+      throw new GeminiApiError(
+        'invalid_model_output',
+        `Model emitted malformed non-object tool arguments for '${fc.name}'.`,
+        false
+      );
+    }
+    out.push({
+      name: fc.name.trim(),
+      args: args as Record<string, unknown>,
+      id: typeof fc.id === 'string' ? fc.id : undefined,
+    });
+  }
+  return out;
+}
+
 async function executeWithTimeoutAndRetry<T>(
   timeoutMs: number,
   maxRetries: number,
@@ -104,17 +141,27 @@ async function executeWithTimeoutAndRetry<T>(
     if (simulateFailure === 'auth_error') {
       throw new GeminiApiError('auth_error', 'Simulated 403 PERMISSION_DENIED authentication error.', false);
     }
-    if (simulateFailure === 'invalid_model_output') {
+    if (simulateFailure === 'invalid_model_output' || simulateFailure === 'empty_response') {
       throw new GeminiApiError(
         'invalid_model_output',
-        'Simulated invalid structured JSON output from model (failed schema validation).',
+        simulateFailure === 'empty_response'
+          ? 'Simulated empty response payload from model.'
+          : 'Simulated invalid structured JSON output from model (failed schema validation).',
+        false
+      );
+    }
+    if (simulateFailure === 'malformed_tool_call') {
+      throw new GeminiApiError(
+        'invalid_model_output',
+        'Simulated malformed function call payload from model (invalid tool args object).',
         false
       );
     }
   }
 
   let lastError: GeminiApiError | null = null;
-  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+  const boundedRetries = Math.max(0, Math.min(2, maxRetries));
+  for (let attempt = 0; attempt <= boundedRetries; attempt++) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(new Error(`Request timed out after ${timeoutMs}ms`)), timeoutMs);
     try {
@@ -122,7 +169,7 @@ async function executeWithTimeoutAndRetry<T>(
     } catch (err) {
       const classified = classifyGeminiError(err);
       lastError = classified;
-      if (!classified.retryable || attempt >= maxRetries) {
+      if (!classified.retryable || attempt >= boundedRetries) {
         throw classified;
       }
       const waitMs = 600 * Math.pow(2, attempt);
@@ -143,8 +190,8 @@ export async function generateStructuredJson<T>(params: {
   simulateFailure?: SimulatedGeminiFailure;
 }): Promise<T> {
   return executeWithTimeoutAndRetry(
-    params.timeoutMs ?? 20000,
-    params.maxRetries ?? 1,
+    params.timeoutMs ?? GEMINI_CALL_TIMEOUT_MS,
+    params.maxRetries ?? MAX_GEMINI_RETRIES,
     params.simulateFailure,
     async (signal) => {
       const ai = getGeminiClient();
@@ -164,7 +211,7 @@ export async function generateStructuredJson<T>(params: {
       }
       try {
         const parsed = JSON.parse(raw) as T;
-        if (!parsed || typeof parsed !== 'object') {
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
           throw new GeminiApiError('invalid_model_output', 'Model returned non-object JSON payload.', true);
         }
         return parsed;
@@ -192,8 +239,8 @@ export async function generateToolDecisionStep(params: {
   modelContent: unknown;
 }> {
   return executeWithTimeoutAndRetry(
-    params.timeoutMs ?? 20000,
-    1,
+    params.timeoutMs ?? GEMINI_CALL_TIMEOUT_MS,
+    MAX_GEMINI_RETRIES,
     params.simulateFailure,
     async (signal) => {
       const ai = getGeminiClient();
@@ -206,15 +253,15 @@ export async function generateToolDecisionStep(params: {
           abortSignal: signal,
         },
       });
-      const calls = (resp.functionCalls || []).map((fc) => ({
-        name: fc.name || '',
-        args: (fc.args || {}) as Record<string, unknown>,
-        id: fc.id,
-      }));
-      const modelContent = resp.candidates?.[0]?.content || { role: 'model', parts: [{ text: resp.text || '' }] };
+      const calls = validateModelToolCalls(resp.functionCalls as Array<{ name?: unknown; args?: unknown; id?: unknown }> | undefined);
+      const text = (resp.text ?? '').trim();
+      if (calls.length === 0 && !text) {
+        throw new GeminiApiError('invalid_model_output', 'Model returned an empty response with zero tool calls and no text.', true);
+      }
+      const modelContent = resp.candidates?.[0]?.content || { role: 'model', parts: [{ text }] };
       return {
         functionCalls: calls,
-        text: (resp.text ?? '').trim(),
+        text,
         modelContent,
       };
     }
@@ -225,7 +272,7 @@ export async function generateWebSearchGrounded(query: string): Promise<{
   summary: string;
   sources: Array<{ title: string; url: string }>;
 }> {
-  return executeWithTimeoutAndRetry(20000, 1, undefined, async (signal) => {
+  return executeWithTimeoutAndRetry(GEMINI_CALL_TIMEOUT_MS, MAX_GEMINI_RETRIES, undefined, async (signal) => {
     const ai = getGeminiClient();
     const resp = await ai.models.generateContent({
       model: GEMINI_MODEL,

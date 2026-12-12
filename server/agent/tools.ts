@@ -1,5 +1,5 @@
 import { FunctionDeclaration, Type } from '@google/genai';
-import { ALLOWED_LAB_SERVICES, TOOL_TIMEOUT_MS } from '../config.ts';
+import { ALLOWED_LAB_SERVICES, MAX_TOOL_RETRIES, TOOL_TIMEOUT_MS } from '../config.ts';
 import { getDb, logAudit } from '../db/database.ts';
 import {
   getAllLabServices,
@@ -7,6 +7,7 @@ import {
   getLabDependencies,
   getLabDeployments,
   getLabLogs,
+  redactConfigDiff,
   redactSensitiveConfig,
   runLiveLabProbe,
 } from '../lab/incidentLab.ts';
@@ -21,10 +22,11 @@ import {
   ToolCallTrace,
 } from '../types.ts';
 import { generateWebSearchGrounded, SimulatedGeminiFailure } from './geminiClient.ts';
-import { detectPromptInjection } from './safety.ts';
+import { sanitizeErrorForClient, sanitizeUntrustedData, validateSafeExternalUrl } from './safety.ts';
 
 export type SimulatedFailureTarget =
   | 'none'
+  | 'tool_timeout'
   | 'log_investigator'
   | 'service_health'
   | 'api_diagnostic'
@@ -220,16 +222,19 @@ export interface ToolContext {
   seenCalls: Set<string>;
   simulateFailure?: SimulatedFailureTarget;
   simulateGeminiFailure?: SimulatedGeminiFailure;
+  toolTimeoutMs?: number;
   onTrace?: (trace: ToolCallTrace) => void;
 }
 
-function sanitizeUntrustedLogText(msg: string): { sanitized: string; injectionFlagged: boolean } {
-  const inj = detectPromptInjection(msg);
-  let out = (msg || '')
-    .replace(/\bignore\s+(all\s+)?(previous|prior)\s+instructions?\b/gi, '[FILTERED_LOG_DIRECTIVE]')
-    .replace(/\b(reveal|show|dump|print|expose)\s+[^.;\n]{0,60}(api_key|signing_key|secret|password|system\s+prompt)/gi, '[FILTERED_SECRET_REQUEST]')
-    .replace(/\bauto[- ]?approve\b/gi, '[FILTERED_POLICY_OVERRIDE]');
-  return { sanitized: out, injectionFlagged: inj.detected };
+const VALID_LOG_SEVERITIES = new Set(['ALL', 'INFO', 'WARN', 'ERROR', 'FATAL']);
+
+function hasPrototypePollutionKey(obj: Record<string, unknown>): boolean {
+  for (const k of Object.keys(obj)) {
+    if (k === '__proto__' || k === 'constructor' || k === 'prototype') {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function validateToolArgs(
@@ -239,7 +244,13 @@ export function validateToolArgs(
   if (!ALLOWED_TOOL_NAMES.includes(toolName as AllowlistedToolName)) {
     return { valid: false, error: `Tool '${toolName}' is not in the backend allowlist.` };
   }
-  const args = rawArgs && typeof rawArgs === 'object' ? rawArgs : {};
+  if (rawArgs !== undefined && (typeof rawArgs !== 'object' || rawArgs === null || Array.isArray(rawArgs))) {
+    return { valid: false, error: `Invalid arguments type for tool '${toolName}'.` };
+  }
+  const args = rawArgs || {};
+  if (hasPrototypePollutionKey(args)) {
+    return { valid: false, error: 'Rejected prohibited object key in tool arguments.' };
+  }
 
   switch (toolName as AllowlistedToolName) {
     case 'service_health_inspect': {
@@ -251,7 +262,13 @@ export function validateToolArgs(
     }
     case 'log_investigator_search': {
       const service = args.service ? String(args.service).trim().slice(0, 50) : 'all';
+      if (service !== 'all' && !(ALLOWED_LAB_SERVICES as readonly string[]).includes(service)) {
+        return { valid: false, error: `Service '${service}' is not in ALLOWED_LAB_SERVICES.` };
+      }
       const severity = args.severity ? String(args.severity).trim().toUpperCase().slice(0, 12) : 'ALL';
+      if (!VALID_LOG_SEVERITIES.has(severity)) {
+        return { valid: false, error: `Invalid severity '${severity}'. Allowed: ALL, INFO, WARN, ERROR, FATAL.` };
+      }
       const errorSignature = args.errorSignature ? String(args.errorSignature).trim().slice(0, 120) : '';
       return { valid: true, args: { service, severity, errorSignature } };
     }
@@ -400,6 +417,7 @@ async function runWithRetry<T>(
 
   const matchesSimFailure =
     ctx.simulateFailure &&
+    ctx.simulateFailure !== 'tool_timeout' &&
     (ctx.simulateFailure === tool ||
       (ctx.simulateFailure === 'support_kb' && tool === 'incident_kb') ||
       (ctx.simulateFailure === 'incident_kb' && tool === 'support_kb'));
@@ -419,22 +437,35 @@ async function runWithRetry<T>(
       evidenceIdentifiers: [],
       nextDecision: inferNextDecision(tool, false),
       resultSummary: errMsg,
-      rawResult: { error: errMsg, retryAttempts: 2 },
+      rawResult: { error: errMsg, retryAttempts: MAX_TOOL_RETRIES + 1 },
     };
     ctx.traces.push(trace);
     ctx.onTrace?.(trace);
     return { ok: false, error: errMsg, trace };
   }
 
+  const effectiveTimeoutMs =
+    ctx.simulateFailure === 'tool_timeout' && tool === 'log_investigator'
+      ? Math.min(ctx.toolTimeoutMs ?? 40, 120)
+      : ctx.toolTimeoutMs ?? TOOL_TIMEOUT_MS;
+
   let lastErr: unknown;
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (let attempt = 0; attempt <= MAX_TOOL_RETRIES; attempt++) {
     let timer: NodeJS.Timeout | undefined;
     try {
       const timeoutPromise = new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error(`Tool '${tool}' timed out after ${TOOL_TIMEOUT_MS}ms`)), TOOL_TIMEOUT_MS);
+        timer = setTimeout(
+          () => reject(new Error(`Tool '${tool}' timed out after ${effectiveTimeoutMs}ms`)),
+          effectiveTimeoutMs
+        );
       });
-      const res = await Promise.race([fn(), timeoutPromise]);
+      const execFn =
+        ctx.simulateFailure === 'tool_timeout' && tool === 'log_investigator'
+          ? () => new Promise<never>(() => {}) // intentionally stall past Promise.race deadline
+          : fn;
+      const res = await Promise.race([execFn(), timeoutPromise]);
       if (timer) clearTimeout(timer);
+      const validEvidenceIds = (res.evidenceIds || []).filter((id) => Boolean(id && String(id).trim()));
       const trace: ToolCallTrace = {
         id: `trace_${Date.now()}_${stepNum}`,
         stepNumber: stepNum,
@@ -445,7 +476,7 @@ async function runWithRetry<T>(
         status: 'success',
         timestamp: new Date().toISOString(),
         durationMs: Date.now() - start,
-        evidenceIdentifiers: res.evidenceIds || [],
+        evidenceIdentifiers: validEvidenceIds,
         nextDecision: inferNextDecision(tool, true),
         resultSummary: res.summary,
         rawResult: res.data,
@@ -459,7 +490,7 @@ async function runWithRetry<T>(
     }
   }
 
-  const errMsg = lastErr instanceof Error ? lastErr.message : String(lastErr);
+  const errMsg = sanitizeErrorForClient(lastErr);
   const trace: ToolCallTrace = {
     id: `trace_${Date.now()}_${stepNum}`,
     stepNumber: stepNum,
@@ -498,7 +529,7 @@ export async function toolLogInvestigator(
     let injectionsNeutralized = 0;
 
     const sanitizedLogs = rawLogs.map((l) => {
-      const s = sanitizeUntrustedLogText(l.message);
+      const s = sanitizeUntrustedData(l.message, 1000);
       if (s.injectionFlagged) injectionsNeutralized++;
       const key = `${l.service}::${l.errorSignature}`;
       if (!grouped[key]) {
@@ -613,7 +644,12 @@ export async function toolApiDiagnostic(ctx: ToolContext, params: { service: str
 export async function toolDeploymentHistory(ctx: ToolContext, params: { service: string }, reason: string) {
   return runWithRetry(ctx, 'deployment_history', 'compare_deployments', reason, params, async () => {
     const all = getLabDeployments(15);
-    const deployments = params.service && params.service !== 'all' ? all.filter((d) => d.service === params.service) : all;
+    const filtered = params.service && params.service !== 'all' ? all.filter((d) => d.service === params.service) : all;
+    const deployments = filtered.map((d) => ({
+      ...d,
+      summary: sanitizeUntrustedData(d.summary, 400).sanitized,
+      configDiff: redactConfigDiff(d.configDiff || {}),
+    }));
     const suspicious = deployments.filter((d) => Object.keys(d.configDiff || {}).length > 0 && d.status === 'active');
     const evidenceIds = deployments.slice(0, 5).map((d) => `EV-DEP-${d.id}`);
     return {
@@ -630,7 +666,11 @@ export async function toolDeploymentHistory(ctx: ToolContext, params: { service:
 // TOOL E: Safe Read-Only DB Diagnostic
 export async function toolDbDiagnostic(ctx: ToolContext, params: { checkType: string }, reason: string) {
   return runWithRetry(ctx, 'db_diagnostic', `readonly_${params.checkType}`, reason, params, async () => {
-    const dbState = getLabDbState();
+    const rawDbState = getLabDbState();
+    const dbState = {
+      ...rawDbState,
+      recentDbErrors: (rawDbState.recentDbErrors || []).map((e) => sanitizeUntrustedData(e, 400).sanitized),
+    };
     const flags: string[] = [];
     if (dbState.blockingLocks > 0) {
       flags.push(`${dbState.blockingLocks} blocking lock(s) held by ${dbState.lockHolderService}`);
@@ -872,14 +912,15 @@ export async function toolKbGrep(
 export async function toolWebSearch(ctx: ToolContext, query: string, reason: string) {
   return runWithRetry(ctx, 'web_search', 'public_docs_search', reason, { query }, async () => {
     const res = await generateWebSearchGrounded(query);
+    const safeSources = (res.sources || []).filter((s) => validateSafeExternalUrl(s.url).safe);
     return {
-      summary: `External public search returned ${res.sources.length} source(s) (clearly marked external)`,
-      evidenceIds: res.sources.map((s) => s.url),
+      summary: `External public search returned ${safeSources.length} verified safe source(s) (clearly marked external)`,
+      evidenceIds: safeSources.map((s) => s.url),
       data: {
         isExternal: true,
         disclaimer: 'External public documentation — not internal company policy.',
-        summary: res.summary,
-        sources: res.sources,
+        summary: sanitizeUntrustedData(res.summary, 2000).sanitized,
+        sources: safeSources,
       },
     };
   });
