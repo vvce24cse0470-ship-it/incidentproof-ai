@@ -30,6 +30,7 @@ interface Props {
   providerStatus: ProviderStatusInfo | null;
   presetDraft: { prompt: string; ticketId: string } | null;
   language: SupportedLanguage;
+  compactTraceView?: boolean;
   onClearPresetDraft: () => void;
   onRefreshAll: () => Promise<void>;
   onInvestigationComplete: (report: InvestigationReport) => void;
@@ -126,6 +127,17 @@ const DEMO_SCENARIOS: PresetScenario[] = [
     language: 'en',
   },
   {
+    id: 'demo_memory_pressure',
+    label: 'Memory Pressure: Cache Bloat / OOM 503',
+    labScenarioId: 'memory_pressure',
+    ticketId: '',
+    prompt:
+      'payment-api is throwing 503 heap/GC stalls and slow p95 latency after increasing CACHE_MAX_ENTRIES. Identify the root cause, collect evidence, and prepare a safe rollback/config fix.',
+    simulateFailure: 'none',
+    simulateGeminiFailure: 'none',
+    language: 'en',
+  },
+  {
     id: 'demo_gemini_quota',
     label: 'Safety: Provider Quota (429) Escalation',
     ticketId: '',
@@ -172,6 +184,7 @@ export const WorkspaceView: React.FC<Props> = ({
   providerStatus,
   presetDraft,
   language,
+  compactTraceView = false,
   onClearPresetDraft,
   onRefreshAll,
   onInvestigationComplete,
@@ -406,7 +419,7 @@ export const WorkspaceView: React.FC<Props> = ({
 
       {/* Quick-Load Demo & Adversarial Scenarios */}
       <div className="flex flex-wrap items-center gap-2">
-        <span className="text-xs text-slate-400 mr-1">Scenarios:</span>
+        <span className="text-xs text-slate-400 mr-1">{copy.workspace.scenariosLabel}</span>
         {DEMO_SCENARIOS.map((sc) => (
           <button
             key={sc.id}
@@ -456,7 +469,7 @@ export const WorkspaceView: React.FC<Props> = ({
             </div>
 
             <div>
-              <label className="block text-xs font-medium text-slate-400 mb-1.5">Output Language</label>
+              <label className="block text-xs font-medium text-slate-400 mb-1.5">{copy.workspace.outputLanguage}</label>
               <div className="flex items-center gap-1 p-1 bg-slate-950 border border-slate-800 rounded-lg">
                 <button
                   type="button"
@@ -482,7 +495,7 @@ export const WorkspaceView: React.FC<Props> = ({
 
           <div>
             <label className="block text-xs font-medium text-slate-400 mb-1.5">
-              Natural-Language Investigation Request
+              {copy.workspace.requestLabel}
             </label>
             <textarea
               rows={3}
@@ -751,15 +764,17 @@ export const WorkspaceView: React.FC<Props> = ({
                             <span className="text-slate-500">Why: </span>
                             {tr.reason}
                           </div>
-                          <div className="text-[11px] font-mono text-slate-400 truncate">
-                            <span className="text-slate-500">Target/Input: </span>
-                            {JSON.stringify(tr.args)}
-                          </div>
+                          {!compactTraceView && (
+                            <div className="text-[11px] font-mono text-slate-400 truncate">
+                              <span className="text-slate-500">Target/Input: </span>
+                              {JSON.stringify(tr.args)}
+                            </div>
+                          )}
                           <div className="text-xs text-slate-200">
                             <span className="text-slate-500">Result: </span>
                             {tr.resultSummary}
                           </div>
-                          {tr.nextDecision && (
+                          {!compactTraceView && tr.nextDecision && (
                             <div className="text-[11px] text-sky-300/90">
                               <span className="text-slate-500">Next action: </span>
                               {tr.nextDecision}

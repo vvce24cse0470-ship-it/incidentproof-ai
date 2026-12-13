@@ -15,6 +15,7 @@
     "test": "tsx server/tests/run_tests.ts",
     "benchmark": "tsx server/tests/run_benchmark.ts",
     "benchmark:deterministic": "tsx server/tests/run_benchmark.ts --deterministic",
+    "benchmark:mocked": "tsx server/tests/run_benchmark.ts --mocked",
     "benchmark:smoke": "tsx server/tests/run_benchmark.ts --live-smoke"
   },
   "dependencies": {

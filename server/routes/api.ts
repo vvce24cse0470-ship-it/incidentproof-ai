@@ -1057,10 +1057,13 @@ apiRouter.get('/memory', (_req: Request, res: Response) => {
 
 apiRouter.post('/memory/preferences', requireReviewerAuth, (req: AuthenticatedRequest, res: Response) => {
   const reviewer = req.reviewer!;
-  const { manualBaselineMinutes, preferredLanguage, responseTone } = (req.body || {}) as {
+  const { manualBaselineMinutes, preferredLanguage, responseTone, preferredReportFormat, compactTraceView } = (req.body ||
+    {}) as {
     manualBaselineMinutes?: number;
     preferredLanguage?: SupportedLanguage;
     responseTone?: string;
+    preferredReportFormat?: string;
+    compactTraceView?: boolean;
   };
   const db = getDb();
   const upsert = db.prepare('INSERT OR REPLACE INTO user_preferences (key, value) VALUES (?, ?)');
@@ -1073,10 +1076,18 @@ apiRouter.post('/memory/preferences', requireReviewerAuth, (req: AuthenticatedRe
   if (responseTone && typeof responseTone === 'string') {
     upsert.run('response_tone', responseTone.slice(0, 60));
   }
+  if (preferredReportFormat && ['markdown', 'json', 'pdf', 'csv'].includes(preferredReportFormat)) {
+    upsert.run('preferred_report_format', preferredReportFormat);
+  }
+  if (typeof compactTraceView === 'boolean') {
+    upsert.run('compact_trace_view', compactTraceView ? 'true' : 'false');
+  }
   logAudit(reviewer.email, 'preferences_updated', 'user_preferences', {
     manualBaselineMinutes,
     preferredLanguage,
     responseTone,
+    preferredReportFormat,
+    compactTraceView,
   });
   res.json({ ok: true });
 });
@@ -1114,10 +1125,21 @@ function hydrateEvaluationRunRow(r: Record<string, unknown>, baselineMinutes: nu
       : activeProvider === 'openrouter'
       ? getOpenRouterModel()
       : getGeminiModel();
+  const evaluationMode =
+    isEnvelope &&
+    (parsed.evaluationMode === 'mocked_openrouter' ||
+      parsed.evaluationMode === 'deterministic_only' ||
+      parsed.evaluationMode === 'live_openrouter' ||
+      parsed.evaluationMode === 'live_gemini')
+      ? (parsed.evaluationMode as EvaluationRunResult['evaluationMode'])
+      : activeProvider === 'openrouter'
+      ? 'live_openrouter'
+      : 'live_gemini';
   const run: EvaluationRunResult = {
     id: String(r.id),
     runAt: String(r.run_at),
     aiProvider: activeProvider,
+    evaluationMode,
     configuredModel,
     providerAvailable: isEnvelope && typeof parsed.providerAvailable === 'boolean' ? parsed.providerAvailable : undefined,
     isLocalInference: false,
@@ -1130,7 +1152,9 @@ function hydrateEvaluationRunRow(r: Record<string, unknown>, baselineMinutes: nu
     manualBaselineMinutes: baselineMinutes,
     avgDurationMs,
     disclaimer:
-      activeProvider === 'openrouter'
+      evaluationMode === 'mocked_openrouter'
+        ? `Mocked OpenRouter harness benchmark executed end-to-end against REAL Incident Lab tools, sandbox dry-run, HTTP approval gates, post-fix checks & rollback using a local loopback mock LLM server (NOT live upstream LLM inference). The ${baselineMinutes}-minute manual SRE baseline is an illustrative configurable reference.`
+        : activeProvider === 'openrouter'
         ? `Synthetic benchmark executed against the controlled SQLite+Express Incident Lab and OpenRouter (${configuredModel}). Skipped live-LLM cases (when OPENROUTER_API_KEY is absent) are excluded from pass denominators. The ${baselineMinutes}-minute manual SRE baseline is an illustrative configurable reference.`
         : `Synthetic benchmark executed live against the controlled SQLite+Express Incident Lab and Gemini API. Skipped live-LLM cases (when GEMINI_API_KEY is absent) are excluded from pass denominators. The ${baselineMinutes}-minute manual SRE baseline is an illustrative configurable reference, not a production SLA measurement.`,
     metrics,
@@ -1194,12 +1218,17 @@ apiRouter.post('/evaluations/run', async (req: Request, res: Response) => {
     res.status(429).json({ error: `Rate limit reached for benchmark runs. Retry in ${rate.retryAfterSec}s.` });
     return;
   }
-  const { limit, deterministicOnly } = (req.body || {}) as { limit?: number; deterministicOnly?: boolean };
+  const { limit, deterministicOnly, mockedOpenRouter } = (req.body || {}) as {
+    limit?: number;
+    deterministicOnly?: boolean;
+    mockedOpenRouter?: boolean;
+  };
   const cleanLimit = typeof limit === 'number' && Number.isFinite(limit) ? Math.max(1, Math.min(20, Math.floor(limit))) : undefined;
   try {
     const result = await runEvaluationSuite({
       limit: cleanLimit,
       deterministicOnly: Boolean(deterministicOnly),
+      mockedOpenRouter: Boolean(mockedOpenRouter),
     });
     res.json(result);
   } catch (err) {

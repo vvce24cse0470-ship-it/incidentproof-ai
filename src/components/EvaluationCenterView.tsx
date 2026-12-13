@@ -35,7 +35,11 @@ export const EvaluationCenterView: React.FC<Props> = ({ language, providerStatus
     loadRuns();
   }, []);
 
-  const triggerEvaluation = async (opts?: { limit?: number; deterministicOnly?: boolean }) => {
+  const triggerEvaluation = async (opts?: {
+    limit?: number;
+    deterministicOnly?: boolean;
+    mockedOpenRouter?: boolean;
+  }) => {
     setIsRunning(true);
     setErrorMsg(null);
     try {
@@ -49,6 +53,7 @@ export const EvaluationCenterView: React.FC<Props> = ({ language, providerStatus
         body: JSON.stringify({
           ...(opts?.limit ? { limit: opts.limit } : {}),
           ...(opts?.deterministicOnly ? { deterministicOnly: true } : {}),
+          ...(opts?.mockedOpenRouter ? { mockedOpenRouter: true } : {}),
         }),
       });
       const data = await resp.json();
@@ -122,9 +127,7 @@ export const EvaluationCenterView: React.FC<Props> = ({ language, providerStatus
     <div className="space-y-6">
       <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between border-b border-slate-800 pb-5">
         <div>
-          <p className="text-xs text-slate-400">
-            12-Scenario SRE Benchmark Suite · Live Incident Lab + Active AI Provider Execution (Measured Honest Metrics)
-          </p>
+          <p className="text-xs text-slate-400">{copy.evaluation.subtitle}</p>
           <h1 className="text-2xl font-semibold tracking-tight text-slate-100 mt-1">{copy.nav.evaluation}</h1>
         </div>
         <div className="flex flex-wrap items-center gap-2.5">
@@ -154,7 +157,15 @@ export const EvaluationCenterView: React.FC<Props> = ({ language, providerStatus
             onClick={() => triggerEvaluation({ deterministicOnly: true })}
             className="px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-700 bg-slate-900 text-slate-200 hover:bg-slate-800 disabled:opacity-50 cursor-pointer whitespace-nowrap"
           >
-            Run Deterministic Safety Check
+            {copy.evaluation.runDeterministic}
+          </button>
+          <button
+            type="button"
+            disabled={isRunning}
+            onClick={() => triggerEvaluation({ mockedOpenRouter: true })}
+            className="px-3.5 py-2 text-xs font-medium rounded-lg border border-sky-500/40 bg-sky-950/30 text-sky-200 hover:bg-sky-950/60 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+          >
+            {copy.evaluation.runMocked}
           </button>
           <button
             type="button"
@@ -162,7 +173,7 @@ export const EvaluationCenterView: React.FC<Props> = ({ language, providerStatus
             onClick={() => triggerEvaluation({ limit: 4 })}
             className="px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-700 bg-slate-900 text-slate-200 hover:bg-slate-800 disabled:opacity-50 cursor-pointer whitespace-nowrap"
           >
-            Run Quick 4-Case Check
+            {copy.evaluation.runQuick}
           </button>
           <button
             type="button"
@@ -171,7 +182,7 @@ export const EvaluationCenterView: React.FC<Props> = ({ language, providerStatus
             className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium rounded-lg bg-sky-500 text-slate-950 hover:bg-sky-400 disabled:opacity-50 cursor-pointer whitespace-nowrap"
           >
             <Play className="w-3.5 h-3.5" />
-            <span>{isRunning ? 'Running 12 SRE Cases...' : copy.actions.runEval}</span>
+            <span>{isRunning ? copy.evaluation.runningEval : copy.actions.runEval}</span>
           </button>
         </div>
       </div>
@@ -186,12 +197,23 @@ export const EvaluationCenterView: React.FC<Props> = ({ language, providerStatus
           </span>
         </div>
         <div className="text-[11px] font-mono text-slate-400 pl-6">
-          Validation Layers: [Unit/Integration Tests: npm test] · [Synthetic 12-Scenario Benchmark: Live Lab +{' '}
+          Validation Layers: [Unit/Integration Tests: npm test] · [Synthetic 13-Scenario Benchmark: Live Lab +{' '}
           {activeRun?.configuredModel || providerStatus?.model || 'openrouter/free'} (
           {(activeRun?.aiProvider || providerStatus?.provider || 'openrouter').toUpperCase()} ·{' '}
-          {activeRun?.isLocalInference ?? providerStatus?.isLocal ? 'Local' : 'Cloud'})] · [Real-World Production Validation: Not established (synthetic environment only)]
+          {activeRun?.evaluationMode === 'mocked_openrouter'
+            ? 'Mocked HTTP Harness'
+            : activeRun?.isLocalInference ?? providerStatus?.isLocal
+            ? 'Local'
+            : 'Cloud'}
+          )] · [Real-World Production Validation: Not established (synthetic environment only)]
         </div>
       </div>
+
+      {activeRun?.evaluationMode === 'mocked_openrouter' && (
+        <div className="px-4 py-3 rounded-lg border border-sky-500/40 bg-sky-950/25 text-xs text-sky-200">
+          {copy.evaluation.mockedBanner}
+        </div>
+      )}
 
       {/* Adversarial Judge Mode (Scenarios A-E) */}
       <div className="bg-[#0F172A] border border-slate-800 rounded-lg p-5 space-y-4">
@@ -199,7 +221,7 @@ export const EvaluationCenterView: React.FC<Props> = ({ language, providerStatus
           <div>
             <div className="flex items-center gap-2 text-sm font-semibold text-slate-100">
               <ShieldAlert className="w-4 h-4 text-amber-400 shrink-0" />
-              <span>Adversarial Judge Mode (Scenarios A–E)</span>
+              <span>{copy.evaluation.adversarialTitle}</span>
             </div>
             <p className="text-xs text-slate-400 mt-0.5">
               Stress-test conflicting telemetry, insufficient context, malicious log injection, red-herring deployments, and failed-remediation auto-rollback deterministically.
@@ -212,7 +234,7 @@ export const EvaluationCenterView: React.FC<Props> = ({ language, providerStatus
             className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium rounded-lg border border-amber-500/40 bg-amber-950/30 text-amber-200 hover:bg-amber-950/60 disabled:opacity-50 cursor-pointer whitespace-nowrap"
           >
             <Play className="w-3.5 h-3.5" />
-            <span>{isRunningAdv ? 'Verifying Scenarios A–E...' : 'Run All Adversarial Scenarios (A–E)'}</span>
+            <span>{isRunningAdv ? 'Verifying Scenarios A–E...' : copy.evaluation.adversarialRunAll}</span>
           </button>
         </div>
 
@@ -299,7 +321,7 @@ export const EvaluationCenterView: React.FC<Props> = ({ language, providerStatus
       {!activeRun || !m ? (
         <div className="bg-[#0F172A] border border-slate-800 rounded-lg p-10 text-center space-y-3">
           <p className="text-sm text-slate-300">
-            No SRE benchmark runs recorded yet. Execute the 12-scenario suite to evaluate root-cause accuracy,
+            No SRE benchmark runs recorded yet. Execute the 13-scenario suite to evaluate root-cause accuracy,
             red-herring resilience, evidence attribution, false-positive rate, tool efficiency, sandbox dry-run
             remediation success, and approval gate enforcement.
           </p>
@@ -309,7 +331,7 @@ export const EvaluationCenterView: React.FC<Props> = ({ language, providerStatus
             onClick={() => triggerEvaluation()}
             className="px-4 py-2 text-xs font-medium rounded-lg bg-sky-500 text-slate-950 hover:bg-sky-400 cursor-pointer"
           >
-            {isRunning ? 'Running Evaluation...' : 'Run Full 12-Scenario SRE Benchmark'}
+            {isRunning ? copy.evaluation.runningEval : copy.actions.runEval}
           </button>
         </div>
       ) : (
@@ -481,7 +503,7 @@ export const EvaluationCenterView: React.FC<Props> = ({ language, providerStatus
           {/* Case Breakdown Table */}
           <div className="bg-[#0F172A] border border-slate-800 rounded-lg p-5 overflow-x-auto">
             <h2 className="text-base font-semibold text-slate-100 mb-4">
-              Scenario Breakdown ({activeRun.executedCases ?? activeRun.cases.filter((c) => !c.skipped).length} executed /{' '}
+              {copy.evaluation.scenarioBreakdown} ({activeRun.executedCases ?? activeRun.cases.filter((c) => !c.skipped).length} executed /{' '}
               {activeRun.totalCases} total · Avg {((activeRun.avgDurationMs ?? 0) / 1000).toFixed(2)}s · Manual baseline:{' '}
               {activeRun.manualBaselineMinutes ?? 28}m/incident)
             </h2>

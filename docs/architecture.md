@@ -9,13 +9,13 @@ IncidentProof AI is structured as a single-origin full-stack Node.js + React pla
 ### Frontend (`src/`)
 - **Framework:** React 19 + TypeScript + Tailwind CSS v4 + Lucide Icons.
 - **Navigation Screens:**
-  - `DashboardView.tsx` — Incident Lab & Overview: live 8-service health grid, `/api/lab/probe/:service` triggers, 10 controlled failure scenarios, KPI cards, confidence distribution, recent investigations, and filterable Audit Log Viewer.
-  - `WorkspaceView.tsx` — Investigation Console: natural-language or ticket-linked prompts, live SSE plan (`ExecutionPlanStep[]`) & tool execution timeline (`ToolCallTrace[]`), fault simulation selectors, and OpenRouter free-tier status pill.
-  - `InvestigationView.tsx` — Evidence & Root Cause: SVG service dependency topology, interactive Evidence Graph (`EvidenceGraph`), ranked competing hypotheses (`RootCauseHypothesis[]`), 4-way evidence discipline (`Observed Facts`, `Inferences`, `Unverified Hypotheses`, `Missing Evidence & Risks`), contradiction alerts, verified memory matches, and PDF/CSV/JSON exports.
+  - `DashboardView.tsx` — Incident Lab & Overview: live 8-service health grid, `/api/lab/probe/:service` triggers, 11 controlled failure scenarios (including `memory_pressure`), KPI cards, confidence distribution, recent investigations, and filterable Audit Log Viewer.
+  - `WorkspaceView.tsx` — Investigation Console: natural-language or ticket-linked prompts, live SSE plan (`ExecutionPlanStep[]`) & tool execution timeline (`ToolCallTrace[]`) with compact/expanded view preference, fault simulation selectors, and OpenRouter free-tier status pill.
+  - `InvestigationView.tsx` — Evidence & Root Cause: SVG service dependency topology, interactive Evidence Graph (`EvidenceGraph`), ranked competing hypotheses (`RootCauseHypothesis[]`), 4-way evidence discipline (`Observed Facts`, `Inferences`, `Unverified Hypotheses`, `Missing Evidence & Risks`), preconditions & verification steps, contradiction alerts, verified memory matches, and Markdown/PDF/CSV/JSON exports.
   - `ApprovalCenterView.tsx` — Remediation & Approvals: first-run/passcode reviewer authentication, anonymous execution test button, dry-run diff preview, SHA-256 `proposalHash` verification, 5-point post-fix check details, one-click snapshot rollback, and local audit outbox.
   - `KnowledgeBaseView.tsx` — Runbooks & KB: hybrid search across 774 Markdown docs (`PlatformSRE` runbooks + `HackerRank` / `Claude` / `Visa` docs) with full-source Markdown viewer.
-  - `EvaluationCenterView.tsx` — SRE Benchmark Suite: 12-scenario evaluation suite, deterministic-only quick runner, Adversarial Judge Mode (Scenarios A–E), and JSON/Markdown report exports.
-  - `MemoryView.tsx` — Memory & Settings: configurable manual triage baseline, localization (`en` / `kn`), and strictly verified-only resolved pattern memory.
+  - `EvaluationCenterView.tsx` — SRE Benchmark Suite: 13-scenario evaluation suite (`EVAL-01`–`EVAL-13`), deterministic-only quick runner, mocked-OpenRouter offline runner, Adversarial Judge Mode (Scenarios A–E), and JSON/Markdown report exports.
+  - `MemoryView.tsx` — Memory & Settings: configurable manual triage baseline, localization (`en` / `kn`), preferred report export format & compact trace preferences, explicit Session Memory vs. Audit Log separation, and strictly verified-only resolved pattern memory.
 
 ### Backend (`server.ts`, `server/routes/api.ts`)
 - **Express 4 Server:** Serves `/api/*` REST + SSE endpoints, security headers (`X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `Permissions-Policy`), and Vite middleware (dev) or built `dist/` static SPA (production).

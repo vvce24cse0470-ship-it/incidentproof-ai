@@ -194,9 +194,7 @@ export const ApprovalCenterView: React.FC<Props> = ({
     <div className="space-y-8">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between border-b border-slate-800 pb-5">
         <div>
-          <p className="text-xs text-slate-400">
-            Authenticated SRE Approval Gate · Idempotent Execution · Pre-Change Snapshots & Live Post-Checks
-          </p>
+          <p className="text-xs text-slate-400">{copy.approvals.subtitle}</p>
           <h1 className="text-2xl font-semibold tracking-tight text-slate-100 mt-1">{copy.nav.approvals}</h1>
         </div>
         <button
@@ -205,7 +203,7 @@ export const ApprovalCenterView: React.FC<Props> = ({
           className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-700 bg-slate-900 text-slate-200 hover:bg-slate-800 cursor-pointer whitespace-nowrap"
         >
           <ShieldCheck className="w-3.5 h-3.5 text-sky-400" />
-          <span>Verify Security Gate Rejects Anonymous Execution</span>
+          <span>{copy.approvals.verifyGateBtn}</span>
         </button>
       </div>
 
@@ -243,7 +241,7 @@ export const ApprovalCenterView: React.FC<Props> = ({
               className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-700 bg-slate-900 text-slate-200 hover:bg-slate-800 cursor-pointer whitespace-nowrap"
             >
               <LogOut className="w-3.5 h-3.5" />
-              <span>Sign Out</span>
+              <span>{copy.approvals.signOut}</span>
             </button>
           </div>
         ) : (
@@ -252,9 +250,7 @@ export const ApprovalCenterView: React.FC<Props> = ({
               <KeyRound className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
               <div>
                 <h2 className="text-sm font-semibold text-slate-100">
-                  {showFirstRunSetup
-                    ? 'First-Run SRE Reviewer Setup (Required to Apply Remediation or Rollback)'
-                    : 'SRE Reviewer Sign-In Required'}
+                  {showFirstRunSetup ? copy.approvals.reviewerSetupTitle : copy.approvals.reviewerSignInTitle}
                 </h2>
                 <p className="text-xs text-slate-400 mt-0.5">
                   {showFirstRunSetup
@@ -332,11 +328,13 @@ export const ApprovalCenterView: React.FC<Props> = ({
 
       {/* Pending Approvals */}
       <div className="space-y-4">
-        <h2 className="text-base font-semibold text-slate-100">Pending Approval Queue ({pending.length})</h2>
+        <h2 className="text-base font-semibold text-slate-100">
+          {copy.approvals.pendingQueue} ({pending.length})
+        </h2>
 
         {pending.length === 0 ? (
           <div className="bg-[#0F172A] border border-slate-800 rounded-lg p-8 text-center text-sm text-slate-400">
-            No pending remediation or response actions queued. Run an investigation in the Investigation Console.
+            {copy.approvals.emptyQueue}
           </div>
         ) : (
           <div className="space-y-4">
@@ -409,7 +407,7 @@ export const ApprovalCenterView: React.FC<Props> = ({
                   <div className="p-3 rounded bg-slate-950 border border-slate-800 text-xs text-slate-300 flex items-start gap-2">
                     <ShieldAlert className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
                     <div>
-                      <span className="font-semibold text-slate-200">Consequences & Blast Radius: </span>
+                      <span className="font-semibold text-slate-200">{copy.approvals.consequences} </span>
                       {apr.consequences}
                       {apr.idempotencyKey && (
                         <span className="block text-[11px] font-mono text-slate-500 mt-1">
@@ -472,7 +470,7 @@ export const ApprovalCenterView: React.FC<Props> = ({
       {decided.length > 0 && (
         <div className="bg-[#0F172A] border border-slate-800 rounded-lg p-6 space-y-3">
           <h2 className="text-base font-semibold text-slate-100">
-            Execution & Post-Verification Audit History ({decided.length})
+            {copy.approvals.auditHistory} ({decided.length})
           </h2>
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse text-xs">
@@ -577,7 +575,7 @@ export const ApprovalCenterView: React.FC<Props> = ({
                             className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded border border-amber-500/40 bg-amber-950/30 text-amber-300 hover:bg-amber-950/60 cursor-pointer"
                           >
                             <RotateCcw className="w-3 h-3" />
-                            <span>Rollback</span>
+                            <span>{copy.approvals.rollback}</span>
                           </button>
                         ) : (
                           <span className="text-slate-600">—</span>
@@ -598,7 +596,7 @@ export const ApprovalCenterView: React.FC<Props> = ({
           <div className="flex items-center gap-2">
             <Mail className="w-4 h-4 text-sky-400" />
             <h2 className="text-base font-semibold text-slate-100">
-              Local Incident Communication Outbox ({outbox.length})
+              {copy.approvals.localOutbox} ({outbox.length})
             </h2>
           </div>
           <span className="text-xs text-slate-400">Simulated local audit table (no external email sent)</span>

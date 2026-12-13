@@ -56,9 +56,7 @@ export const KnowledgeBaseView: React.FC<Props> = ({ language }) => {
     <div className="space-y-6">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between border-b border-slate-800 pb-5">
         <div>
-          <p className="text-xs text-slate-400">
-            Hybrid Retrieval Engine · SQLite FTS5 BM25 + TF-IDF Cosine + RRF across SRE Runbooks & KB
-          </p>
+          <p className="text-xs text-slate-400">{copy.kb.subtitle}</p>
           <h1 className="text-2xl font-semibold tracking-tight text-slate-100 mt-1">{copy.nav.knowledge_base}</h1>
         </div>
         <div className="flex flex-wrap items-center gap-4 text-xs font-mono tabular-nums text-slate-300">
@@ -78,7 +76,7 @@ export const KnowledgeBaseView: React.FC<Props> = ({ language }) => {
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Search SRE runbooks & KB (e.g. 'PAYMENT_GATEWAY_MODE', 'blocking lock', 'JWKS kid', 'wrong login page')..."
+            placeholder={copy.kb.searchPlaceholder}
             className="w-full pl-10 pr-4 py-2.5 text-sm bg-[#0F172A] border border-slate-800 rounded-lg text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-sky-500"
           />
         </div>
@@ -90,7 +88,7 @@ export const KnowledgeBaseView: React.FC<Props> = ({ language }) => {
           }}
           className="px-3.5 py-2.5 text-sm bg-[#0F172A] border border-slate-800 rounded-lg text-slate-200"
         >
-          <option value="all">All Domains</option>
+          <option value="all">{copy.kb.allDomains}</option>
           <option value="PlatformSRE">PlatformSRE Runbooks</option>
           <option value="HackerRank">HackerRank</option>
           <option value="Claude">Claude</option>
@@ -170,7 +168,7 @@ export const KnowledgeBaseView: React.FC<Props> = ({ language }) => {
           {!activeDoc ? (
             <div className="h-full min-h-[260px] flex flex-col items-center justify-center text-center text-slate-400 space-y-2">
               <BookOpen className="w-6 h-6 text-slate-500" />
-              <p className="text-sm">Select any runbook or knowledge-base article on the left to inspect its full Markdown source.</p>
+              <p className="text-sm">{copy.kb.selectArticlePrompt}</p>
             </div>
           ) : (
             <div className="space-y-3">

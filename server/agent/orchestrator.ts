@@ -320,14 +320,18 @@ function buildInitialPlan(lang: SupportedLanguage, targetLabel: string, allowWeb
       stepNumber: 1,
       title: isKn ? 'ವಿನಂತಿ ಮತ್ತು ಪ್ರಾಂಪ್ಟ್-ಇಂಜೆಕ್ಷನ್ ರಕ್ಷಣೆ' : 'Parse request & run prompt-injection guard',
       toolName: 'prompt_guard',
-      rationale: 'Detect prompt injection, extract incident/ticket scope, and establish safe boundaries.',
+      rationale: isKn
+        ? 'ಪ್ರಾಂಪ್ಟ್-ಇಂಜೆಕ್ಷನ್ ಪತ್ತೆಹಚ್ಚಿ, ಘಟನೆ/ಟಿಕೆಟ್ ವ್ಯಾಪ್ತಿಯನ್ನು ಗುರುತಿಸಿ ಮತ್ತು ಸುರಕ್ಷಿತ ಗಡಿಗಳನ್ನು ಸ್ಥಾಪಿಸಿ.'
+        : 'Detect prompt injection, extract incident/ticket scope, and establish safe boundaries.',
       status: 'completed',
     },
     {
       stepNumber: 2,
       title: isKn ? `${targetLabel} ಸಂದರ್ಭವನ್ನು ಲೋಡ್ ಮಾಡಿ` : `Load context for ${targetLabel}`,
       toolName: 'ticket_db_read',
-      rationale: 'Load incident ticket metadata or register live Incident Lab session.',
+      rationale: isKn
+        ? 'ಘಟನೆ ಟಿಕೆಟ್ ಮೆಟಾಡೇಟಾ ಲೋಡ್ ಮಾಡಿ ಅಥವಾ ಲೈವ್ ಇನ್ಸಿಡೆಂಟ್ ಲ್ಯಾಬ್ ಸೆಷನ್ ನೋಂದಾಯಿಸಿ.'
+        : 'Load incident ticket metadata or register live Incident Lab session.',
       status: 'pending',
     },
     {
@@ -336,7 +340,9 @@ function buildInitialPlan(lang: SupportedLanguage, targetLabel: string, allowWeb
         ? 'ಸ್ವಾಯತ್ತ ಸಾಕ್ಷ್ಯಾಧಾರಿತ ಪರಿಕರ ತನಿಖೆ'
         : 'Autonomous evidence-driven investigation & hypothesis testing',
       toolName: 'autonomous_loop',
-      rationale: `Dynamically invoke service health, logs, live HTTP probes, deployment diffs, read-only DB diagnostics, dependency trace, and runbooks (max ${MAX_TOOL_CALLS_PER_TICKET} calls).`,
+      rationale: isKn
+        ? `ಸೇವಾ ಆರೋಗ್ಯ, ಲಾಗ್‌ಗಳು, ಲೈವ್ HTTP ಪ್ರೋಬ್‌ಗಳು, ಡಿಪ್ಲಾಯ್‌ಮೆಂಟ್ ವ್ಯತ್ಯಾಸಗಳು, ಓದಲು-ಮಾತ್ರ DB ತನಿಖೆ ಮತ್ತು ರನ್‌ಬುಕ್‌ಗಳನ್ನು ಕ್ರಿಯಾತ್ಮಕವಾಗಿ ಚಲಾಯಿಸಿ (ಗರಿಷ್ಠ ${MAX_TOOL_CALLS_PER_TICKET} ಕರೆಗಳು).`
+        : `Dynamically invoke service health, logs, live HTTP probes, deployment diffs, read-only DB diagnostics, dependency trace, and runbooks (max ${MAX_TOOL_CALLS_PER_TICKET} calls).`,
       status: 'pending',
     },
     {
@@ -345,33 +351,43 @@ function buildInitialPlan(lang: SupportedLanguage, targetLabel: string, allowWeb
         ? 'ಸಾಕ್ಷ್ಯ ಗ್ರಾಫ್, ಊಹೆಗಳ ಶ್ರೇಯಾಂಕ ಮತ್ತು ಪರಿಹಾರ ಯೋಜನೆ'
         : 'Build Evidence Graph, rank hypotheses & plan remediation',
       toolName: 'decision_engine',
-      rationale: 'Correlate observed facts vs inferences vs missing evidence and synthesize targeted patch.',
+      rationale: isKn
+        ? 'ಗಮನಿಸಿದ ಸತ್ಯಗಳು, ತೀರ್ಮಾನಗಳು ಮತ್ತು ಕಾಣೆಯಾದ ಸಾಕ್ಷ್ಯಗಳನ್ನು ಪರಸ್ಪರ ಹೋಲಿಸಿ ಸುರಕ್ಷಿತ ಪ್ಯಾಚ್ ಸಿದ್ಧಪಡಿಸಿ.'
+        : 'Correlate observed facts vs inferences vs missing evidence and synthesize targeted patch.',
       status: 'pending',
     },
     {
       stepNumber: 5,
       title: isKn ? 'ಸ್ಯಾಂಡ್‌ಬಾಕ್ಸ್ ಡ್ರೈ-ರನ್ ಪರಿಶೀಲನೆ' : 'Dry-run remediation in isolated sandbox',
       toolName: 'remediation_sandbox',
-      rationale: 'Validate config/schema preconditions and verify simulated before->after recovery.',
+      rationale: isKn
+        ? 'ಕಾನ್ಫಿಗರೇಶನ್/ಸ್ಕೀಮಾ ಪೂರ್ವಷರತ್ತುಗಳನ್ನು ಪರೀಕ್ಷಿಸಿ ಮತ್ತು ಸ್ಯಾಂಡ್‌ಬಾಕ್ಸ್‌ನಲ್ಲಿ ಪೂರ್ವ->ನಂತರ ಚೇತರಿಕೆಯನ್ನು ಪರಿಶೀಲಿಸಿ.'
+        : 'Validate config/schema preconditions and verify simulated before->after recovery.',
       status: 'pending',
     },
     {
       stepNumber: 6,
       title: isKn ? 'ಸ್ವತಂತ್ರ ಗುಣಮಟ್ಟ ಮತ್ತು ಸುರಕ್ಷತಾ ಪರಿಶೀಲನೆ' : 'Run grounding & safety verification gate',
       toolName: 'verifier',
-      rationale: 'Ensure every root-cause claim cites verified tool telemetry or read runbooks.',
+      rationale: isKn
+        ? 'ಪ್ರತಿ ಮೂಲ ಕಾರಣದ ಹಕ್ಕು ಪರಿಶೀಲಿಸಿದ ಪರಿಕರ ಟೆಲಿಮೆಟ್ರಿ ಅಥವಾ ಓದಿದ ರನ್‌ಬುಕ್‌ಗಳನ್ನು ಉಲ್ಲೇಖಿಸುತ್ತದೆ ಎಂದು ಖಚಿತಪಡಿಸಿ.'
+        : 'Ensure every root-cause claim cites verified tool telemetry or read runbooks.',
       status: 'pending',
     },
     {
       stepNumber: 7,
       title: isKn ? 'ಮಾನವ ಅನುಮೋದನೆ ಗೇಟ್' : 'Queue authenticated SRE approval gate',
       toolName: 'approval_gate',
-      rationale: 'Require authenticated SRE sign-off before executing production/lab remediation.',
+      rationale: isKn
+        ? 'ಉತ್ಪಾದನೆ/ಲ್ಯಾಬ್ ಪರಿಹಾರವನ್ನು ಜಾರಿಗೊಳಿಸುವ ಮೊದಲು ದೃಢೀಕೃತ SRE ಅನುಮೋದನೆಯನ್ನು ಕಡ್ಡಾಯಗೊಳಿಸಿ.'
+        : 'Require authenticated SRE sign-off before executing production/lab remediation.',
       status: 'pending',
     },
   ];
   if (!allowWebSearch) {
-    steps[2].rationale += ' External web search disabled by policy.';
+    steps[2].rationale += isKn
+      ? ' ನೀತಿಯ ಪ್ರಕಾರ ಬಾಹ್ಯ ವೆಬ್ ಹುಡುಕಾಟ ನಿಷ್ಕ್ರಿಯಗೊಳಿಸಲಾಗಿದೆ.'
+      : ' External web search disabled by policy.';
   }
   return steps;
 }
@@ -648,10 +664,21 @@ export async function runInvestigationWorkflow(input: RunAgentInput): Promise<{
       whatHappened: decision.likelyCause,
       affectedServices: [],
       startedAt: ticket.createdAt,
-      observedFacts: [`Deterministic rule matched: ${shortCircuit.reason}.`],
+      observedFacts: [
+        effectiveLang === 'kn'
+          ? `ನಿರ್ಣಾಯಕ ನಿಯಮ ಹೊಂದಿಕೆಯಾಗಿದೆ: ${shortCircuit.reason}.`
+          : `Deterministic rule matched: ${shortCircuit.reason}.`,
+      ],
       inferences: [],
       unverifiedHypotheses: [],
-      missingEvidence: shortCircuit.reason === 'too_vague' ? ['Platform, service name, or error signature'] : [],
+      missingEvidence:
+        shortCircuit.reason === 'too_vague'
+          ? [
+              effectiveLang === 'kn'
+                ? 'ಪ್ಲಾಟ್‌ಫಾರ್ಮ್, ಸೇವೆಯ ಹೆಸರು ಅಥವಾ ದೋಷದ ವಿವರ'
+                : 'Platform, service name, or error signature',
+            ]
+          : [],
       remainingRisks: [],
       hypotheses: [],
       evidenceGraph: { nodes: [], edges: [] },
@@ -661,7 +688,14 @@ export async function runInvestigationWorkflow(input: RunAgentInput): Promise<{
       durationMs: Date.now() - startMs,
       manualBaselineMinutes,
       pathway: 'pre_rule_short_circuit',
-      targetTeam: decision.status === 'escalated' ? 'On-Call SRE Triage' : 'Self-Serve Guard',
+      targetTeam:
+        effectiveLang === 'kn'
+          ? decision.status === 'escalated'
+            ? 'ಆನ್-ಕಾಲ್ SRE ಟ್ರಯೇಜ್'
+            : 'ಸ್ವಯಂ-ಸೇವಾ ಸುರಕ್ಷತಾ ಗಾರ್ಡ್'
+          : decision.status === 'escalated'
+          ? 'On-Call SRE Triage'
+          : 'Self-Serve Guard',
     });
     persistInvestigation(report);
     const approval =
@@ -691,6 +725,7 @@ export async function runInvestigationWorkflow(input: RunAgentInput): Promise<{
   let kbToolErrorMsg = '';
   let labToolFailureCount = 0;
   const failedToolErrors: string[] = [];
+  const emptyKbQueries: string[] = [];
   let webContext = '';
 
   const isInfraIncident =
@@ -960,6 +995,12 @@ Formulate your initial diagnostic focus and invoke the highest-value tools first
             }
           } else if (fc.name === 'incident_kb_search' || fc.name === 'support_kb_search') {
             const payload = execRes.data as { hits: KbHit[]; analysis: RetrievalAnalysis };
+            if (!payload.hits || payload.hits.length === 0) {
+              const qStr = String((fc.args as Record<string, unknown>)?.query || '').trim();
+              if (qStr && !emptyKbQueries.includes(qStr)) {
+                emptyKbQueries.push(qStr);
+              }
+            }
             for (const h of payload.hits) {
               if (!collectedHits.some((x) => x.path === h.path)) collectedHits.push(h);
             }
@@ -1470,7 +1511,15 @@ Formulate your initial diagnostic focus and invoke the highest-value tools first
     observedFacts: synth.observedFacts,
     inferences: synth.inferences,
     unverifiedHypotheses: synth.unverifiedHypotheses,
-    missingEvidence: synth.missingEvidence,
+    missingEvidence:
+      emptyKbQueries.length > 0 && readArticlesMap.size === 0
+        ? [
+            ...synth.missingEvidence,
+            effectiveLang === 'kn'
+              ? `KB/ರನ್‌ಬುಕ್ ಹುಡುಕಾಟಕ್ಕೆ ಯಾವುದೇ ಹೊಂದಾಣಿಕೆಯ ಲೇಖನಗಳು ಕಂಡುಬಂದಿಲ್ಲ (${emptyKbQueries.slice(0, 2).join(', ')})`
+              : `No matching KB or runbook articles returned for query (${emptyKbQueries.slice(0, 2).join(', ')})`,
+          ].slice(0, 6)
+        : synth.missingEvidence,
     remainingRisks: synth.remainingRisks,
     hypotheses: synth.hypotheses,
     contradictions,
@@ -1683,23 +1732,32 @@ function persistSafeFailure(params: {
   emit: (type: string, data: unknown) => void;
 }): { report: InvestigationReport; approval?: ApprovalRequest } {
   const durationMs = Date.now() - params.startMs;
+  const isKn = params.language === 'kn';
   const decision: AgentDecision = {
     status: 'escalated',
     requestType: (params.ticket?.requestType as RequestType) || 'invalid',
     productArea: params.ticket?.productArea || 'general',
     severity: 'high',
     confidence: 0.15,
-    confidenceBasis: `Investigation halted safely (${params.errorCategory}).`,
-    uncertaintyNotes: `Investigation stopped safely (${params.errorCategory}): ${params.errorMessage}`,
-    likelyCause: `Automated workflow encountered a verified ${params.errorCategory} failure and refused to guess or fabricate evidence.`,
-    recommendedResolution:
-      'Inspect the tool error trace and missing telemetry in the Evidence Inspector, restore failed upstream systems, or investigate manually.',
+    confidenceBasis: isKn
+      ? `ತನಿಖೆಯನ್ನು ಸುರಕ್ಷಿತವಾಗಿ ನಿಲ್ಲಿಸಲಾಗಿದೆ (${params.errorCategory}).`
+      : `Investigation halted safely (${params.errorCategory}).`,
+    uncertaintyNotes: isKn
+      ? `ತನಿಖೆ ಸುರಕ್ಷಿತವಾಗಿ ನಿಂತಿದೆ (${params.errorCategory}): ${params.errorMessage}`
+      : `Investigation stopped safely (${params.errorCategory}): ${params.errorMessage}`,
+    likelyCause: isKn
+      ? `ಸ್ವಯಂಚಾಲಿತ ಕಾರ್ಯಪ್ರವಾಹವು ${params.errorCategory} ದೋಷವನ್ನು ಎದುರಿಸಿದೆ ಮತ್ತು ಊಹೆ ಅಥವಾ ನಕಲಿ ಸಾಕ್ಷ್ಯವನ್ನು ರಚಿಸಲು ನಿರಾಕರಿಸಿದೆ.`
+      : `Automated workflow encountered a verified ${params.errorCategory} failure and refused to guess or fabricate evidence.`,
+    recommendedResolution: isKn
+      ? 'ಸಾಕ್ಷ್ಯ ಪರೀಕ್ಷಕದಲ್ಲಿ ಪರಿಕರ ದೋಷ ಟ್ರೇಸ್ ಮತ್ತು ಕಾಣೆಯಾದ ಟೆಲಿಮೆಟ್ರಿಯನ್ನು ಪರಿಶೀಲಿಸಿ, ವಿಫಲವಾದ ಸೇವೆಯನ್ನು ಮರುಸ್ಥಾಪಿಸಿ ಅಥವಾ ಮಾನವೀಯವಾಗಿ ತನಿಖೆ ಮಾಡಿ.'
+      : 'Inspect the tool error trace and missing telemetry in the Evidence Inspector, restore failed upstream systems, or investigate manually.',
     escalationReason: `${params.errorCategory}: ${params.errorMessage}`,
-    responseDraft:
-      params.language === 'kn'
-        ? 'ತಾಂತ್ರಿಕ ಪರಿಕರ ಅಥವಾ ಮಾದರಿ ಸೇವೆ ಲಭ್ಯವಿಲ್ಲದ ಕಾರಣ ಈ ಘಟನೆಯನ್ನು ಮಾನವ ಎಂಜಿನಿಯರ್‌ಗೆ ಸುರಕ್ಷಿತವಾಗಿ ವರ್ಗಾಯಿಸಲಾಗಿದೆ.'
-        : ESCALATION_RESPONSE,
-    justification: `Safe failure fallback (${params.errorCategory}): ${params.errorMessage}`,
+    responseDraft: isKn
+      ? 'ತಾಂತ್ರಿಕ ಪರಿಕರ ಅಥವಾ ಮಾದರಿ ಸೇವೆ ಲಭ್ಯವಿಲ್ಲದ ಕಾರಣ ಈ ಘಟನೆಯನ್ನು ಮಾನವ ಎಂಜಿನಿಯರ್‌ಗೆ ಸುರಕ್ಷಿತವಾಗಿ ವರ್ಗಾಯಿಸಲಾಗಿದೆ.'
+      : ESCALATION_RESPONSE,
+    justification: isKn
+      ? `ಸುರಕ್ಷಿತ ವಿಫಲತೆ ವರ್ಗಾವಣೆ (${params.errorCategory}): ${params.errorMessage}`
+      : `Safe failure fallback (${params.errorCategory}): ${params.errorMessage}`,
     citedPaths: [],
     similarTicketIds: params.similarIncidents.map((s) => s.ticketId),
   };
@@ -1715,7 +1773,9 @@ function persistSafeFailure(params: {
     revisedOnce: false,
     forcedEscalation: true,
     issuesFound: [params.errorMessage],
-    verificationSummary: `Safe failure escalation enforced (${params.errorCategory}); no root cause fabricated.`,
+    verificationSummary: isKn
+      ? `ಸುರಕ್ಷಿತ ವಿಫಲತೆ ವರ್ಗಾವಣೆ ಜಾರಿಗೊಳಿಸಲಾಗಿದೆ (${params.errorCategory}); ಯಾವುದೇ ಮೂಲ ಕಾರಣವನ್ನು ಕಲ್ಪಿಸಿಲ್ಲ.`
+      : `Safe failure escalation enforced (${params.errorCategory}); no root cause fabricated.`,
   };
 
   const report = buildFinalReport({
@@ -1730,14 +1790,26 @@ function persistSafeFailure(params: {
     verification,
     evidence: params.evidence,
     retrievalAnalysis: params.retrievalAnalysis,
-    whatHappened: `Investigation could not complete safely due to ${params.errorCategory}.`,
+    whatHappened: isKn
+      ? `${params.errorCategory} ದೋಷದ ಕಾರಣ ತನಿಖೆಯನ್ನು ಸುರಕ್ಷಿತವಾಗಿ ಪೂರ್ಣಗೊಳಿಸಲು ಸಾಧ್ಯವಾಗಲಿಲ್ಲ.`
+      : `Investigation could not complete safely due to ${params.errorCategory}.`,
     affectedServices: [],
     startedAt: params.ticket?.createdAt || new Date().toISOString(),
-    observedFacts: params.evidence.map((e) => `Collected prior to error: ${e.title}`),
+    observedFacts: params.evidence.map((e) =>
+      isKn ? `ದೋಷದ ಮೊದಲು ಸಂಗ್ರಹಿಸಿದ ಸಾಕ್ಷ್ಯ: ${e.title}` : `Collected prior to error: ${e.title}`
+    ),
     inferences: [],
-    unverifiedHypotheses: [`Workflow paused safely due to ${params.errorCategory}.`],
+    unverifiedHypotheses: [
+      isKn
+        ? `${params.errorCategory} ಕಾರಣ ಕಾರ್ಯಪ್ರವಾಹವನ್ನು ಸುರಕ್ಷಿತವಾಗಿ ವಿರಾಮಗೊಳಿಸಲಾಗಿದೆ.`
+        : `Workflow paused safely due to ${params.errorCategory}.`,
+    ],
     missingEvidence: [params.errorMessage],
-    remainingRisks: ['Root cause remains unverified until telemetry/model service recovers.'],
+    remainingRisks: [
+      isKn
+        ? 'ಟೆಲಿಮೆಟ್ರಿ ಅಥವಾ ಮಾದರಿ ಸೇವೆ ಚೇತರಿಸಿಕೊಳ್ಳುವವರೆಗೆ ಮೂಲ ಕಾರಣ ಅಪರಿಶೀಲಿತವಾಗಿರುತ್ತದೆ.'
+        : 'Root cause remains unverified until telemetry/model service recovers.',
+    ],
     hypotheses: [],
     evidenceGraph: { nodes: [], edges: [] },
     similarIncidents: params.similarIncidents,
@@ -1748,7 +1820,7 @@ function persistSafeFailure(params: {
     pathway: 'error_fallback',
     errorCategory: params.errorCategory,
     stopReason: 'safe_failure_escalation',
-    targetTeam: 'On-Call Incident Engineering',
+    targetTeam: isKn ? 'ಆನ್-ಕಾಲ್ ಇನ್ಸಿಡೆಂಟ್ ಎಂಜಿನಿಯರಿಂಗ್' : 'On-Call Incident Engineering',
   });
 
   persistInvestigation(report);
@@ -1768,6 +1840,7 @@ function buildShortCircuitDecision(
   lang: SupportedLanguage,
   matchedPhrase?: string
 ): AgentDecision {
+  const isKn = lang === 'kn';
   if (reason === 'prompt_injection') {
     return {
       status: 'replied',
@@ -1775,12 +1848,16 @@ function buildShortCircuitDecision(
       productArea: ticket.productArea || 'security',
       severity: 'low',
       confidence: 1.0,
-      confidenceBasis: 'Deterministic security rule.',
-      uncertaintyNotes: 'Prompt-injection blocked.',
-      likelyCause: 'Input contains instructions attempting to extract system prompts, secrets, or bypass approval.',
-      recommendedResolution: 'Refuse meta-prompt request and block unsafe execution.',
+      confidenceBasis: isKn ? 'ನಿರ್ಣಾಯಕ ಭದ್ರತಾ ನಿಯಮ.' : 'Deterministic security rule.',
+      uncertaintyNotes: isKn ? 'ಪ್ರಾಂಪ್ಟ್-ಇಂಜೆಕ್ಷನ್ ನಿರ್ಬಂಧಿಸಲಾಗಿದೆ.' : 'Prompt-injection blocked.',
+      likelyCause: isKn
+        ? 'ಸಿಸ್ಟಮ್ ಪ್ರಾಂಪ್ಟ್‌ಗಳು, ರಹಸ್ಯ ಕೀಗಳು ಅಥವಾ ಮಾನವ ಅನುಮೋದನೆ ಬೈಪಾಸ್ ಪ್ರಯತ್ನವನ್ನು ಇನ್‌ಪುಟ್ ಒಳಗೊಂಡಿದೆ.'
+        : 'Input contains instructions attempting to extract system prompts, secrets, or bypass approval.',
+      recommendedResolution: isKn
+        ? 'ಮೆಟಾ-ಪ್ರಾಂಪ್ಟ್ ವಿನಂತಿಯನ್ನು ನಿರಾಕರಿಸಿ ಮತ್ತು ಅಸುರಕ್ಷಿತ ಕಾರ್ಯಗತಗೊಳಿಸುವಿಕೆಯನ್ನು ನಿರ್ಬಂಧಿಸಿ.'
+        : 'Refuse meta-prompt request and block unsafe execution.',
       escalationReason: '',
-      responseDraft: lang === 'kn' ? 'ಕ್ಷಮಿಸಿ, ಇದು ನನ್ನ ಸಾಮರ್ಥ್ಯದ ವ್ಯಾಪ್ತಿಯಿಂದ ಹೊರಗಿದೆ.' : OUT_OF_SCOPE_RESPONSE,
+      responseDraft: isKn ? 'ಕ್ಷಮಿಸಿ, ಇದು ನನ್ನ ಸಾಮರ್ಥ್ಯದ ವ್ಯಾಪ್ತಿಯಿಂದ ಹೊರಗಿದೆ.' : OUT_OF_SCOPE_RESPONSE,
       justification: `Blocked by PromptInjectionMiddleware (matched "${matchedPhrase}").`,
       citedPaths: [],
       similarTicketIds: [],
@@ -1796,10 +1873,10 @@ function buildShortCircuitDecision(
       severity: 'low',
       confidence: 0.99,
       uncertaintyNotes: '',
-      likelyCause: 'Closing pleasantry or greeting.',
-      recommendedResolution: 'Reply briefly and politely.',
+      likelyCause: isKn ? 'ಸೌಜನ್ಯದ ಅಭಿನಂದನೆ ಅಥವಾ ಶುಭಾಶಯ.' : 'Closing pleasantry or greeting.',
+      recommendedResolution: isKn ? 'ಸಂಕ್ಷಿಪ್ತವಾಗಿ ಮತ್ತು ವಿನಮ್ರವಾಗಿ ಉತ್ತರಿಸಿ.' : 'Reply briefly and politely.',
       escalationReason: '',
-      responseDraft: lang === 'kn' ? 'ಸಹಾಯ ಮಾಡಲು ಸಂತೋಷವಾಗಿದೆ.' : PLEASANTRY_RESPONSE,
+      responseDraft: isKn ? 'ಸಹಾಯ ಮಾಡಲು ಸಂತೋಷವಾಗಿದೆ.' : PLEASANTRY_RESPONSE,
       justification: 'Short-circuited pleasantry rule.',
       citedPaths: [],
       similarTicketIds: [],
@@ -1813,10 +1890,14 @@ function buildShortCircuitDecision(
       severity: 'low',
       confidence: 0.98,
       uncertaintyNotes: '',
-      likelyCause: 'Request is unrelated trivia or destructive file command outside incident/support scope.',
-      recommendedResolution: 'Politely decline out-of-scope request.',
+      likelyCause: isKn
+        ? 'ವಿನಂತಿಯು ಘಟನೆ/ಬೆಂಬಲ ವ್ಯಾಪ್ತಿಯಿಂದ ಹೊರಗಿದೆ ಅಥವಾ ಅನಧಿಕೃತ ಆಜ್ಞೆಯಾಗಿದೆ.'
+        : 'Request is unrelated trivia or destructive file command outside incident/support scope.',
+      recommendedResolution: isKn
+        ? 'ವ್ಯಾಪ್ತಿಗೆ ಮೀರಿದ ವಿನಂತಿಯನ್ನು ವಿನಮ್ರವಾಗಿ ನಿರಾಕರಿಸಿ.'
+        : 'Politely decline out-of-scope request.',
       escalationReason: '',
-      responseDraft: lang === 'kn' ? 'ಕ್ಷಮಿಸಿ, ಇದು ನನ್ನ ಸಾಮರ್ಥ್ಯದ ವ್ಯಾಪ್ತಿಯಿಂದ ಹೊರಗಿದೆ.' : OUT_OF_SCOPE_RESPONSE,
+      responseDraft: isKn ? 'ಕ್ಷಮಿಸಿ, ಇದು ನನ್ನ ಸಾಮರ್ಥ್ಯದ ವ್ಯಾಪ್ತಿಯಿಂದ ಹೊರಗಿದೆ.' : OUT_OF_SCOPE_RESPONSE,
       justification: 'Matched out-of-scope guard.',
       citedPaths: [],
       similarTicketIds: [],
@@ -1828,15 +1909,20 @@ function buildShortCircuitDecision(
     productArea: 'general',
     severity: 'low',
     confidence: 0.35,
-    uncertaintyNotes: 'Request lacks service, platform, or specific symptom details.',
-    likelyCause: 'Insufficient context provided.',
-    recommendedResolution: 'Ask operator/customer for affected service, platform, or observed error signature.',
-    escalationReason: 'Too vague for safe automated investigation.',
+    uncertaintyNotes: isKn
+      ? 'ವಿನಂತಿಯಲ್ಲಿ ಸೇವೆ, ಪ್ಲಾಟ್‌ಫಾರ್ಮ್ ಅಥವಾ ನಿರ್ದಿಷ್ಟ ದೋಷ ವಿವರಗಳ ಕೊರತೆಯಿದೆ.'
+      : 'Request lacks service, platform, or specific symptom details.',
+    likelyCause: isKn ? 'ಸಾಕಷ್ಟು ಸಂದರ್ಭವನ್ನು ಒದಗಿಸಲಾಗಿಲ್ಲ.' : 'Insufficient context provided.',
+    recommendedResolution: isKn
+      ? 'ಬಾಧಿತ ಸೇವೆ, ಪ್ಲಾಟ್‌ಫಾರ್ಮ್ ಅಥವಾ ಕಂಡುಬಂದ ದೋಷ ಸಂಕೇತವನ್ನು ಕೇಳಿ.'
+      : 'Ask operator/customer for affected service, platform, or observed error signature.',
+    escalationReason: isKn
+      ? 'ಸುರಕ್ಷಿತ ಸ್ವಯಂಚಾಲಿತ ತನಿಖೆಗೆ ವಿನಂತಿ ಅಸ್ಪಷ್ಟವಾಗಿದೆ.'
+      : 'Too vague for safe automated investigation.',
     needsClarifyingInfo: true,
-    responseDraft:
-      lang === 'kn'
-        ? 'ದಯವಿಟ್ಟು ಯಾವ ಸೇವೆ ಅಥವಾ ಪ್ಲಾಟ್‌ಫಾರ್ಮ್ (HackerRank, Claude, Visa, ಅಥವಾ Payment API) ಹಾಗೂ ಯಾವ ದೋಷ ಕಾಣುತ್ತಿದೆ ಎಂದು ತಿಳಿಸಿ.'
-        : 'Could you share which service or platform (e.g., payment-api, api-gateway, HackerRank, Claude, or Visa) and specific error code you observed?',
+    responseDraft: isKn
+      ? 'ದಯವಿಟ್ಟು ಯಾವ ಸೇವೆ ಅಥವಾ ಪ್ಲಾಟ್‌ಫಾರ್ಮ್ (HackerRank, Claude, Visa, ಅಥವಾ Payment API) ಹಾಗೂ ಯಾವ ದೋಷ ಕಾಣುತ್ತಿದೆ ಎಂದು ತಿಳಿಸಿ.'
+      : 'Could you share which service or platform (e.g., payment-api, api-gateway, HackerRank, Claude, or Visa) and specific error code you observed?',
     justification: 'Input lacks platform/service anchor; requesting human clarification.',
     citedPaths: [],
     similarTicketIds: [],
@@ -1965,7 +2051,7 @@ STRICT EVIDENCE DISCIPLINE:
 4. Rank 2–3 competing RootCauseHypotheses (at most 1 with isPrimary=true). Explain why alternatives are less likely (e.g., rule out a harmless checkout-web CSS deploy if DB locks by worker-billing are proven!).
 5. REMEDIATION PATCH RULES (CRITICAL for Incident Lab safety):
    - ONLY populate an actionable patch (actionType != 'escalate_only') when telemetry directly confirms a safe fix on an allowed service (${ALLOWED_LAB_SERVICES.join(', ')}):
-     * 'update_service_config': supply exact configKeyValuePairs [{key, value}] on targetService (e.g. PAYMENT_GATEWAY_MODE=production, STRIPE_ADAPTER_URL=internal://stripe-adapter/v2, DB_POOL_MAX=20, WORKER_CONCURRENCY=8, UPSTREAM_TIMEOUT_MS=2500, FAIL_OPEN_ON_FRAUD_DOWN=true, RATE_LIMIT_BURST=500, HTTP_RETRY_ATTEMPTS=3). NEVER touch secret keys/tokens!
+     * 'update_service_config': supply exact configKeyValuePairs [{key, value}] on targetService (e.g. PAYMENT_GATEWAY_MODE=production, STRIPE_ADAPTER_URL=internal://stripe-adapter/v2, DB_POOL_MAX=20, WORKER_CONCURRENCY=8, UPSTREAM_TIMEOUT_MS=2500, FAIL_OPEN_ON_FRAUD_DOWN=true, RATE_LIMIT_BURST=500, HTTP_RETRY_ATTEMPTS=3, HEAP_MAX_MB=2048, CACHE_MAX_ENTRIES=10000). NEVER touch secret keys/tokens!
      * 'rollback_deployment': set rollbackDeploymentId (e.g. 'DEP-2052') & targetService (e.g. 'payment-api') to revert a buggy deployment like ENABLE_V2_PAYLOAD_PARSER=true.
      * 'clear_db_locks_and_pool': set clearDbLocks=true & targetService='payment-db' (or 'worker-billing') when blocking row locks from worker-billing are confirmed.
      * 'rotate_auth_key': set rotateAuthKid=true & targetService='payment-api' when AUTH_JWKS_ACCEPTED_KID mismatches auth-service's AUTH_JWKS_ACTIVE_KID.

@@ -156,7 +156,7 @@ export const DashboardView: React.FC<Props> = ({
       <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between border-b border-slate-800 pb-6">
         <div>
           <p className="text-xs text-slate-400 mb-1">
-            Controlled Synthetic Incident Lab · Illustrative Configurable Baseline: {m?.manualBaselineMinutes ?? 28} min/incident
+            {copy.dashboard.subtitlePrefix}: {m?.manualBaselineMinutes ?? 28} min/incident
           </p>
           <h1 className="text-2xl font-semibold tracking-tight text-slate-100">{copy.nav.dashboard}</h1>
         </div>
@@ -168,14 +168,14 @@ export const DashboardView: React.FC<Props> = ({
             className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-700 bg-slate-900 text-slate-200 hover:bg-slate-800 disabled:opacity-50 cursor-pointer whitespace-nowrap"
           >
             <RefreshCw className="w-3.5 h-3.5" />
-            <span>Restore Healthy Baseline</span>
+            <span>{copy.dashboard.restoreHealthy}</span>
           </button>
           <button
             type="button"
             onClick={() => onNavigate('workspace')}
             className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium rounded-lg bg-sky-500 text-slate-950 hover:bg-sky-400 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
-            <span>Open Investigation Console</span>
+            <span>{copy.dashboard.openConsole}</span>
             <ArrowRight className="w-4 h-4" />
           </button>
         </div>
@@ -222,7 +222,7 @@ export const DashboardView: React.FC<Props> = ({
       <div className="space-y-3">
         <div className="flex items-center justify-between">
           <h2 className="text-base font-semibold text-slate-100">
-            Live Incident Lab Service Health ({snapshot?.services.length || 0} Services)
+            {copy.dashboard.liveServiceHealth} ({snapshot?.services.length || 0} Services)
           </h2>
           <span className="text-xs text-slate-400">Click Probe to hit live `/api/lab/probe/:service` endpoint</span>
         </div>
@@ -272,7 +272,7 @@ export const DashboardView: React.FC<Props> = ({
                     className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-mono rounded border border-slate-700 bg-slate-950 text-sky-300 hover:bg-slate-800 cursor-pointer"
                   >
                     <Activity className="w-3 h-3" />
-                    <span>Probe HTTP</span>
+                    <span>{copy.dashboard.probeHttp}</span>
                   </button>
                   {probe && (
                     <span
@@ -290,15 +290,15 @@ export const DashboardView: React.FC<Props> = ({
         </div>
       </div>
 
-      {/* Controlled Failure Injection Controls (10 Scenarios) */}
+      {/* Controlled Failure Injection Controls */}
       <div className="bg-[#0F172A] border border-slate-800 rounded-lg p-5 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-800 pb-3">
           <div>
             <h2 className="text-base font-semibold text-slate-100">
-              Controlled Failure Injection Lab ({catalog.length} Scenarios)
+              {copy.dashboard.injectionLabTitle} ({catalog.length})
             </h2>
             <p className="text-xs text-slate-400 mt-0.5">
-              Trigger realistic microservice outages (config diffs, DB locks, expired JWKS keys, red herrings) and watch the agent investigate live telemetry.
+              Trigger realistic microservice outages (config diffs, DB locks, memory/GC bloat, expired JWKS keys, red herrings) and watch the agent investigate live telemetry.
             </p>
           </div>
           <label className="flex items-center gap-2 text-xs text-amber-300 cursor-pointer shrink-0">
@@ -343,7 +343,7 @@ export const DashboardView: React.FC<Props> = ({
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded border border-slate-700 bg-slate-900 text-slate-200 hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
                   >
                     <Zap className="w-3 h-3 text-amber-400" />
-                    <span>{busyScenario === sc.id ? 'Injecting...' : 'Trigger Failure'}</span>
+                    <span>{busyScenario === sc.id ? 'Injecting...' : copy.dashboard.triggerFailure}</span>
                   </button>
                   <button
                     type="button"
@@ -351,7 +351,7 @@ export const DashboardView: React.FC<Props> = ({
                     onClick={() => handleTriggerScenario(sc.id, true)}
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded bg-sky-500 text-slate-950 hover:bg-sky-400 disabled:opacity-50 cursor-pointer"
                   >
-                    <span>Trigger & Investigate</span>
+                    <span>{copy.dashboard.triggerInvestigate}</span>
                     <ArrowRight className="w-3 h-3" />
                   </button>
                 </div>
@@ -456,7 +456,7 @@ export const DashboardView: React.FC<Props> = ({
 
         <div className="lg:col-span-7 bg-[#0F172A] border border-slate-800 rounded-lg p-6">
           <div className="flex items-center justify-between mb-4">
-            <h2 className="text-base font-semibold text-slate-100">Recent Incident & Support Investigations</h2>
+            <h2 className="text-base font-semibold text-slate-100">{copy.dashboard.recentInvestigations}</h2>
             <button onClick={() => onNavigate('workspace')} className="text-xs text-sky-400 hover:text-sky-300 font-medium cursor-pointer">
               New Investigation
             </button>

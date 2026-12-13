@@ -40,7 +40,7 @@ Open `http://localhost:3000` in your browser.
    - **Detected Telemetry Contradictions:** `CONTRA-DEPLOY-VS-DBLOCK` disproving the `checkout-web` CSS deployment.
    - **Interactive Evidence Graph & Ranked Hypotheses:** Primary hypothesis (`worker-billing` blocking locks) linked to supporting `EV-DB-*` / `EV-LOG-*` nodes vs. rejected alternative (`checkout-web`).
    - **4-Way Evidence Discipline:** Observed Facts vs. Inferences vs. Unverified Hypotheses vs. Missing Evidence & Risks.
-   - **Proposed Safe Remediation & Sandbox Dry-Run:** `clear_db_locks_and_pool` validated on an in-memory sandbox clone (`HTTP 503 -> HTTP 200`), while live `payment-api` remains untouched (`HTTP 503`).
+   - **Proposed Safe Remediation & Sandbox Dry-Run:** `clear_db_locks_and_pool` validated on an in-memory sandbox clone (`HTTP 503 -> HTTP 200`), while live `payment-api` remains untouched (`HTTP 503`), with redacted Markdown/PDF/CSV/JSON report exports.
 
 ### Step 4: Human Approval, 5-Point Verification & Audit Trail (Remediation & Approvals)
 1. Open **Remediation & Approvals**.
@@ -68,9 +68,10 @@ If OpenRouter free-tier rate limits (`429`) occur or `OPENROUTER_API_KEY` is not
      - **C:** Malicious log prompt-injection neutralization + `[REDACTED]` secret masking
      - **D:** Red-herring UI deploy disproved vs. `worker-billing` DB locks
      - **E:** Failed post-fix check (`HTTP 422`) triggering verified automatic snapshot rollback (`rolled_back`)
-   - Click **Run Deterministic Safety Check** -> **3/3 deterministic cases** pass (`100%`) with the 9 live-LLM cases transparently marked `SKIPPED`.
+   - Click **Run Deterministic Safety Check** -> **3/3 deterministic cases** pass (`100%`) with the 10 live-LLM cases transparently marked `SKIPPED`, or click **Run Mocked OpenRouter Check (13)** to execute all 13 benchmark cases end-to-end against a local mocked-OpenRouter HTTP harness.
 3. **Run Terminal Mocked OpenRouter Integration Proof:**
    ```powershell
    npm test
+   npm run benchmark:mocked
    ```
    Point out `[OPENROUTER-1]` through `[OPENROUTER-8]` verifying OpenAI tool calling, 429 retry, free-model restriction, prototype-pollution blocking, and 2-turn end-to-end approval execution.

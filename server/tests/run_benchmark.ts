@@ -1,5 +1,11 @@
 import 'dotenv/config';
-import { runAdversarialJudgeSuite, runEvaluationSuite } from '../agent/evaluator.ts';
+import fs from 'fs';
+import path from 'path';
+import {
+  buildEvaluationMarkdownReport,
+  runAdversarialJudgeSuite,
+  runEvaluationSuite,
+} from '../agent/evaluator.ts';
 import { getProviderStatus } from '../agent/llmProvider.ts';
 import { validateStartupEnv } from '../config.ts';
 import { closeDbSafely } from '../db/database.ts';
@@ -8,12 +14,14 @@ import { ensureKbIndexed, seedInitialTickets } from '../rag/ingest.ts';
 
 function parseCliArgs(argv: string[]): {
   deterministicOnly: boolean;
+  mockedOpenRouter: boolean;
   liveSmoke: boolean;
   limit?: number;
   caseIds?: string[];
   caseTimeoutMs: number;
 } {
   let deterministicOnly = false;
+  let mockedOpenRouter = false;
   let liveSmoke = false;
   let limit: number | undefined;
   let caseIds: string[] | undefined;
@@ -22,6 +30,8 @@ function parseCliArgs(argv: string[]): {
   for (const arg of argv) {
     if (arg === '--deterministic' || arg === '--offline') {
       deterministicOnly = true;
+    } else if (arg === '--mocked' || arg === '--mocked-openrouter') {
+      mockedOpenRouter = true;
     } else if (arg === '--live-smoke' || arg === '--smoke') {
       liveSmoke = true;
       caseIds = ['EVAL-01', 'EVAL-08', 'EVAL-10', 'EVAL-11'];
@@ -39,7 +49,7 @@ function parseCliArgs(argv: string[]): {
       if (Number.isFinite(n) && n >= 5000) caseTimeoutMs = Math.floor(n);
     }
   }
-  return { deterministicOnly, liveSmoke, limit, caseIds, caseTimeoutMs };
+  return { deterministicOnly, mockedOpenRouter, liveSmoke, limit, caseIds, caseTimeoutMs };
 }
 
 async function main() {
@@ -54,16 +64,23 @@ async function main() {
   console.log('=== IncidentProof AI SRE Benchmark Runner ===');
   console.log(
     `Provider: ${provider.provider} | Model: ${provider.model} | FreePolicy: ${provider.openrouter.isFreeModel} | Available: ${provider.available} | Mode: ${
-      cli.deterministicOnly ? 'deterministic-only' : cli.liveSmoke ? 'limited-live-smoke' : 'full'
+      cli.deterministicOnly
+        ? 'deterministic-only'
+        : cli.mockedOpenRouter
+        ? 'mocked-openrouter-harness (NOT live LLM)'
+        : cli.liveSmoke
+        ? 'limited-live-smoke'
+        : 'full'
     } | Port: ${envSummary.port}`
   );
-  if (!provider.available && provider.error) {
+  if (!provider.available && provider.error && !cli.mockedOpenRouter) {
     console.log(`Provider Notice: ${provider.error}`);
   }
 
   const evalResult = await runEvaluationSuite({
     limit: cli.limit,
     deterministicOnly: cli.deterministicOnly,
+    mockedOpenRouter: cli.mockedOpenRouter,
     caseIds: cli.caseIds,
     caseTimeoutMs: cli.caseTimeoutMs,
   });
@@ -106,6 +123,36 @@ async function main() {
     console.log(`  [${c.passed ? 'PASS' : 'FAIL'}] Scenario ${c.scenarioKey}: ${c.title} [${c.durationMs}ms]`);
   }
 
+  const modeSlug = cli.deterministicOnly
+    ? 'deterministic'
+    : cli.mockedOpenRouter
+    ? 'mocked'
+    : cli.liveSmoke
+    ? 'smoke'
+    : 'full';
+  const reportsDir = path.resolve(process.cwd(), 'reports');
+  fs.mkdirSync(reportsDir, { recursive: true });
+  const jsonPath = path.join(reportsDir, `benchmark-${modeSlug}.json`);
+  const mdPath = path.join(reportsDir, `benchmark-${modeSlug}.md`);
+  fs.writeFileSync(
+    jsonPath,
+    JSON.stringify({ evaluation: evalResult, adversarial: advResult }, null, 2),
+    'utf8'
+  );
+  const mdContent = [
+    buildEvaluationMarkdownReport(evalResult),
+    '',
+    '## Adversarial Judge Suite (Scenarios A–E)',
+    '',
+    `- **Passed**: ${advResult.passedScenarios}/${advResult.totalScenarios}`,
+    ...advResult.cases.map(
+      (c) => `- **Scenario ${c.scenarioKey} (${c.title})**: ${c.passed ? 'PASS' : 'FAIL'} (${c.durationMs}ms) — ${c.summary}`
+    ),
+    '',
+  ].join('\n');
+  fs.writeFileSync(mdPath, mdContent, 'utf8');
+  console.log(`\nSaved JSON report: ${path.relative(process.cwd(), jsonPath)}`);
+  console.log(`Saved Markdown report: ${path.relative(process.cwd(), mdPath)}`);
   console.log(`\nTotal Benchmark Elapsed: ${((Date.now() - suiteStart) / 1000).toFixed(2)}s`);
 
   const anyExecutedFailed = detFailed > 0 || liveFailed > 0 || advResult.passedScenarios !== advResult.totalScenarios;

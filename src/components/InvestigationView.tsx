@@ -2,6 +2,9 @@ import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Clock,
   Download,
   ExternalLink,
   GitBranch,
@@ -11,6 +14,7 @@ import {
   ShieldCheck,
   Wrench,
 } from 'lucide-react';
+import { ReportExportFormat } from '../App';
 import { UI_COPY } from '../i18n';
 import {
   ApprovalRequest,
@@ -25,6 +29,7 @@ import {
 import {
   downloadReportCsv,
   downloadReportJson,
+  downloadReportMarkdown,
   downloadReportPdf,
   formatQualitativeConfidence,
 } from '../utils/exportReport';
@@ -35,6 +40,8 @@ interface Props {
   labState: LabStatePayload | null;
   approvals?: ApprovalRequest[];
   language: SupportedLanguage;
+  preferredReportFormat?: ReportExportFormat;
+  compactTraceView?: boolean;
   onSelectReport: (r: InvestigationReport) => void;
   onNavigate: (screen: NavScreen) => void;
 }
@@ -92,6 +99,8 @@ export const InvestigationView: React.FC<Props> = ({
   labState,
   approvals,
   language,
+  preferredReportFormat = 'markdown',
+  compactTraceView = false,
   onSelectReport,
   onNavigate,
 }) => {
@@ -100,6 +109,7 @@ export const InvestigationView: React.FC<Props> = ({
   const [selectedNode, setSelectedNode] = useState<EvidenceGraphNode | null>(null);
   const [evidenceFilter, setEvidenceFilter] = useState<EvidenceFilter>('all');
   const [evidenceQuery, setEvidenceQuery] = useState<string>('');
+  const [expandedTimelineId, setExpandedTimelineId] = useState<string | null>(null);
 
   const hypotheses: RootCauseHypothesis[] = useMemo(() => {
     if (!report) return [];
@@ -263,8 +273,24 @@ export const InvestigationView: React.FC<Props> = ({
           )}
           <button
             type="button"
+            onClick={() => downloadReportMarkdown(report, linkedApproval)}
+            className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border cursor-pointer whitespace-nowrap ${
+              preferredReportFormat === 'markdown'
+                ? 'border-sky-500/60 bg-sky-500/15 text-sky-200 hover:bg-sky-500/25'
+                : 'border-slate-700 bg-slate-900 text-slate-200 hover:bg-slate-800'
+            }`}
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span>{copy.actions.downloadMarkdown}</span>
+          </button>
+          <button
+            type="button"
             onClick={() => downloadReportPdf(report, linkedApproval)}
-            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-700 bg-slate-900 text-slate-200 hover:bg-slate-800 cursor-pointer whitespace-nowrap"
+            className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border cursor-pointer whitespace-nowrap ${
+              preferredReportFormat === 'pdf'
+                ? 'border-sky-500/60 bg-sky-500/15 text-sky-200 hover:bg-sky-500/25'
+                : 'border-slate-700 bg-slate-900 text-slate-200 hover:bg-slate-800'
+            }`}
           >
             <Download className="w-3.5 h-3.5" />
             <span>{copy.actions.downloadPdf}</span>
@@ -272,7 +298,11 @@ export const InvestigationView: React.FC<Props> = ({
           <button
             type="button"
             onClick={() => downloadReportCsv(report)}
-            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-700 bg-slate-900 text-slate-200 hover:bg-slate-800 cursor-pointer whitespace-nowrap"
+            className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border cursor-pointer whitespace-nowrap ${
+              preferredReportFormat === 'csv'
+                ? 'border-sky-500/60 bg-sky-500/15 text-sky-200 hover:bg-sky-500/25'
+                : 'border-slate-700 bg-slate-900 text-slate-200 hover:bg-slate-800'
+            }`}
           >
             <Download className="w-3.5 h-3.5" />
             <span>{copy.actions.downloadCsv}</span>
@@ -280,7 +310,11 @@ export const InvestigationView: React.FC<Props> = ({
           <button
             type="button"
             onClick={() => downloadReportJson(report, linkedApproval)}
-            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-700 bg-slate-900 text-slate-200 hover:bg-slate-800 cursor-pointer whitespace-nowrap"
+            className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border cursor-pointer whitespace-nowrap ${
+              preferredReportFormat === 'json'
+                ? 'border-sky-500/60 bg-sky-500/15 text-sky-200 hover:bg-sky-500/25'
+                : 'border-slate-700 bg-slate-900 text-slate-200 hover:bg-slate-800'
+            }`}
           >
             <Download className="w-3.5 h-3.5" />
             <span>{copy.actions.downloadJson}</span>
@@ -376,7 +410,7 @@ export const InvestigationView: React.FC<Props> = ({
           </div>
         </div>
         <div className="bg-[#0F172A] border border-slate-800 rounded-lg p-4">
-          <div className="text-xs text-slate-400">Affected Services</div>
+          <div className="text-xs text-slate-400">{copy.report.affectedServices}</div>
           <div className="mt-1 text-xs font-mono text-slate-100 truncate">
             {report.affectedServices?.length ? report.affectedServices.join(', ') : report.classification.productArea}
           </div>
@@ -386,7 +420,7 @@ export const InvestigationView: React.FC<Props> = ({
           <div className="mt-1 text-sm font-mono text-slate-100 truncate">{report.classification.requestType}</div>
         </div>
         <div className="bg-[#0F172A] border border-slate-800 rounded-lg p-4">
-          <div className="text-xs text-slate-400">Severity</div>
+          <div className="text-xs text-slate-400">{copy.report.severity}</div>
           <div
             className={`mt-1 text-sm font-semibold uppercase ${
               report.classification.severity === 'critical' || report.classification.severity === 'high'
@@ -398,7 +432,7 @@ export const InvestigationView: React.FC<Props> = ({
           </div>
         </div>
         <div className="bg-[#0F172A] border border-slate-800 rounded-lg p-4">
-          <div className="text-xs text-slate-400">Qualitative Confidence</div>
+          <div className="text-xs text-slate-400">{copy.report.confidenceBand}</div>
           <div className="mt-1 text-base font-mono text-sky-400 font-semibold">
             {formatQualitativeConfidence(report.confidence, report.missingEvidence?.length || 0).band}
           </div>
@@ -411,7 +445,7 @@ export const InvestigationView: React.FC<Props> = ({
       {/* Executive Summary + Confidence Basis */}
       <div className="bg-[#0F172A] border border-slate-800 rounded-lg p-5 space-y-3">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-          <h2 className="text-sm font-semibold text-slate-100">What Happened & Primary Root Cause</h2>
+          <h2 className="text-sm font-semibold text-slate-100">{copy.report.whatHappenedSection}</h2>
           {report.confidenceBasis && (
             <span className="text-xs text-slate-400 font-mono">Basis: {report.confidenceBasis}</span>
           )}
@@ -419,11 +453,11 @@ export const InvestigationView: React.FC<Props> = ({
         <p className="text-sm text-slate-200 leading-relaxed">{report.whatHappened || report.originalIssue}</p>
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-3 border-t border-slate-800">
           <div>
-            <div className="text-xs font-medium text-slate-400">Confirmed / Primary Likely Cause</div>
+            <div className="text-xs font-medium text-slate-400">{copy.report.likelyCause}</div>
             <p className="text-sm text-slate-200 mt-1 leading-relaxed">{report.likelyCause}</p>
           </div>
           <div>
-            <div className="text-xs font-medium text-slate-400">Recommended Remediation Summary</div>
+            <div className="text-xs font-medium text-slate-400">{copy.report.recommendedRemediation}</div>
             <p className="text-sm text-slate-200 mt-1 leading-relaxed">{report.recommendedResolution}</p>
           </div>
         </div>
@@ -590,7 +624,7 @@ export const InvestigationView: React.FC<Props> = ({
         <div className="lg:col-span-5 bg-[#0F172A] border border-slate-800 rounded-lg p-5 space-y-3">
           <div className="flex items-center justify-between">
             <h2 className="text-sm font-semibold text-slate-100">
-              Ranked Root-Cause Hypotheses ({hypotheses.length})
+              {copy.report.competingHypotheses} ({hypotheses.length})
             </h2>
             <span className="text-[11px] text-slate-400">Click to highlight graph evidence</span>
           </div>
@@ -650,7 +684,7 @@ export const InvestigationView: React.FC<Props> = ({
             <div className="flex items-center gap-2">
               <Layers className="w-4 h-4 text-sky-400" />
               <h2 className="text-sm font-semibold text-slate-100">
-                Interactive Evidence Graph ({graphNodes.length} nodes · {graphEdges.length} edges)
+                {copy.report.evidenceGraph} ({graphNodes.length} nodes · {graphEdges.length} edges)
               </h2>
             </div>
             {activeHypothesis && (
@@ -849,7 +883,7 @@ export const InvestigationView: React.FC<Props> = ({
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="bg-[#0F172A] border border-slate-800 rounded-lg p-4 space-y-2">
           <h3 className="text-xs font-semibold uppercase tracking-wide text-emerald-400">
-            1. Observed Facts ({observedFacts.length})
+            {copy.report.observedFacts} ({observedFacts.length})
           </h3>
           {observedFacts.length === 0 ? (
             <p className="text-xs text-slate-500">No direct observations recorded.</p>
@@ -864,7 +898,7 @@ export const InvestigationView: React.FC<Props> = ({
 
         <div className="bg-[#0F172A] border border-slate-800 rounded-lg p-4 space-y-2">
           <h3 className="text-xs font-semibold uppercase tracking-wide text-sky-400">
-            2. Inferences ({inferences.length})
+            {copy.report.inferences} ({inferences.length})
           </h3>
           {inferences.length === 0 ? (
             <p className="text-xs text-slate-500">No derived causal inferences listed.</p>
@@ -879,7 +913,7 @@ export const InvestigationView: React.FC<Props> = ({
 
         <div className="bg-[#0F172A] border border-slate-800 rounded-lg p-4 space-y-2">
           <h3 className="text-xs font-semibold uppercase tracking-wide text-amber-400">
-            3. Unverified Hypotheses ({unverifiedHypotheses.length})
+            {copy.report.unverifiedHypotheses} ({unverifiedHypotheses.length})
           </h3>
           {unverifiedHypotheses.length === 0 ? (
             <p className="text-xs text-slate-500">No unverified hypotheses remaining.</p>
@@ -894,7 +928,7 @@ export const InvestigationView: React.FC<Props> = ({
 
         <div className="bg-[#0F172A] border border-slate-800 rounded-lg p-4 space-y-2">
           <h3 className="text-xs font-semibold uppercase tracking-wide text-rose-400">
-            4. Missing Evidence & Risks ({missingEvidence.length + remainingRisks.length})
+            {copy.report.missingEvidenceRisks} ({missingEvidence.length + remainingRisks.length})
           </h3>
           {missingEvidence.length === 0 && remainingRisks.length === 0 ? (
             <p className="text-xs text-slate-500">{report.uncertaintyNotes || 'No missing evidence flagged.'}</p>
@@ -921,7 +955,7 @@ export const InvestigationView: React.FC<Props> = ({
               <div className="flex items-center gap-2">
                 <Wrench className="w-4 h-4 text-sky-400" />
                 <h2 className="text-sm font-semibold text-slate-100">
-                  Proposed Safe Remediation & Sandbox Dry-Run
+                  {copy.report.proposedRemediation}
                 </h2>
               </div>
               <button
@@ -929,7 +963,7 @@ export const InvestigationView: React.FC<Props> = ({
                 onClick={() => onNavigate('approvals')}
                 className="text-xs text-sky-400 hover:underline font-medium cursor-pointer"
               >
-                Open Remediation & Approvals Gate
+                {copy.report.openApprovalsGate}
               </button>
             </div>
 
@@ -963,9 +997,35 @@ export const InvestigationView: React.FC<Props> = ({
                     </div>
                   )}
                   <div className="sm:col-span-2 text-slate-300">
+                    <span className="text-slate-400">{copy.report.humanApprovalReq}: </span>
+                    <span className={report.remediationPlan.requiresHumanApproval ? 'text-amber-300 font-semibold' : 'text-slate-200'}>
+                      {report.remediationPlan.requiresHumanApproval ? copy.report.yesRequired : copy.report.noNotRequired}
+                    </span>
+                  </div>
+                  <div className="sm:col-span-2 text-slate-300">
                     <span className="text-slate-400">Rollback Strategy: </span>
                     {report.remediationPlan.rollbackStrategy}
                   </div>
+                  {report.remediationPlan.preconditions.length > 0 && (
+                    <div className="sm:col-span-2 text-slate-300">
+                      <span className="text-slate-400 block mb-1">{copy.report.preconditions}:</span>
+                      <ul className="list-disc pl-4 space-y-0.5 text-slate-300">
+                        {report.remediationPlan.preconditions.map((pre, idx) => (
+                          <li key={idx}>{pre}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                  {report.remediationPlan.verificationSteps.length > 0 && (
+                    <div className="sm:col-span-2 text-slate-300">
+                      <span className="text-slate-400 block mb-1">{copy.report.verificationSteps}:</span>
+                      <ul className="list-disc pl-4 space-y-0.5 text-emerald-300/90">
+                        {report.remediationPlan.verificationSteps.map((vs, idx) => (
+                          <li key={idx}>{vs}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
                 </div>
 
                 {report.dryRunReport && (
@@ -1035,7 +1095,7 @@ export const InvestigationView: React.FC<Props> = ({
         <div className="lg:col-span-5 space-y-6">
           <div className="bg-[#0F172A] border border-slate-800 rounded-lg p-5 space-y-3">
             <div className="flex items-center justify-between">
-              <h2 className="text-sm font-semibold text-slate-200">Quality & Grounding Verification</h2>
+              <h2 className="text-sm font-semibold text-slate-200">{copy.report.qualityVerification}</h2>
               {v.passed ? (
                 <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-400">
                   <ShieldCheck className="w-4 h-4" /> Passed
@@ -1070,7 +1130,7 @@ export const InvestigationView: React.FC<Props> = ({
           <div className="bg-[#0F172A] border border-slate-800 rounded-lg p-5 space-y-3">
             <div className="flex items-center justify-between gap-2">
               <h2 className="text-sm font-semibold text-slate-200">
-                Evidence Explorer ({filteredEvidence.length}/{report.retrievedDocumentation.length})
+                {copy.report.evidenceExplorer} ({filteredEvidence.length}/{report.retrievedDocumentation.length})
               </h2>
               {report.retrievalAnalysis && (
                 <span className="text-[11px] font-mono text-slate-400">
@@ -1217,7 +1277,7 @@ export const InvestigationView: React.FC<Props> = ({
           {/* Similar Incidents */}
           <div className="bg-[#0F172A] border border-slate-800 rounded-lg p-5 space-y-3">
             <h2 className="text-sm font-semibold text-slate-200">
-              Similar / Prior Incidents ({report.similarIncidents.length})
+              {copy.report.similarIncidents} ({report.similarIncidents.length})
             </h2>
             {report.similarIncidents.length === 0 ? (
               <p className="text-xs text-slate-500">No similar historical tickets matched.</p>
@@ -1237,6 +1297,104 @@ export const InvestigationView: React.FC<Props> = ({
             )}
           </div>
         </div>
+      </div>
+
+      {/* Chronological Observation & Tool Execution Timeline */}
+      <div className="bg-[#0F172A] border border-slate-800 rounded-lg p-5 space-y-3">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Clock className="w-4 h-4 text-sky-400" />
+            <h2 className="text-sm font-semibold text-slate-100">
+              {copy.report.timelineTitle} ({report.toolExecutionHistory.length})
+            </h2>
+          </div>
+          {report.startedAt && (
+            <span className="text-[11px] font-mono text-slate-400">
+              Started: {new Date(report.startedAt).toLocaleString()}
+            </span>
+          )}
+        </div>
+        {report.toolExecutionHistory.length === 0 ? (
+          <p className="text-xs text-slate-400">{copy.report.timelineEmpty}</p>
+        ) : (
+          <div className="divide-y divide-slate-800/80">
+            {report.toolExecutionHistory.map((tr) => {
+              const isExpanded = expandedTimelineId === tr.id;
+              return (
+                <div key={tr.id} className="py-3 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setExpandedTimelineId(isExpanded ? null : tr.id)}
+                    className="w-full text-left flex items-start justify-between gap-3 cursor-pointer"
+                  >
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-mono text-slate-500">#{tr.stepNumber}</span>
+                        <span className="font-mono text-sky-400">
+                          {tr.tool}.{tr.mode}
+                        </span>
+                        <span
+                          className={`font-mono ${
+                            tr.status === 'success'
+                              ? 'text-emerald-400'
+                              : tr.status === 'blocked'
+                              ? 'text-rose-400'
+                              : 'text-amber-400'
+                          }`}
+                        >
+                          {tr.status.toUpperCase()}
+                        </span>
+                        {tr.timestamp && (
+                          <span className="font-mono text-[10px] text-slate-500">
+                            {new Date(tr.timestamp).toLocaleTimeString()}
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-slate-400">
+                        <span className="text-slate-500">Why: </span>
+                        {tr.reason}
+                      </div>
+                      <div className="text-slate-200">
+                        <span className="text-slate-500">Result: </span>
+                        {tr.resultSummary}
+                      </div>
+                      {!compactTraceView && tr.nextDecision && (
+                        <div className="text-[11px] text-sky-300/90">
+                          <span className="text-slate-500">Next decision: </span>
+                          {tr.nextDecision}
+                        </div>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0 font-mono text-slate-400">
+                      <span>{tr.durationMs}ms</span>
+                      {isExpanded ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
+                    </div>
+                  </button>
+                  {isExpanded && (
+                    <div className="mt-2 ml-4 p-3 rounded bg-slate-950 border border-slate-800 font-mono text-[11px] text-slate-300 space-y-1.5 overflow-x-auto">
+                      <div>
+                        <span className="text-slate-500">Args: </span>
+                        {JSON.stringify(tr.args)}
+                      </div>
+                      {tr.nextDecision && (
+                        <div className="text-sky-300">
+                          <span className="text-slate-500">Next decision: </span>
+                          {tr.nextDecision}
+                        </div>
+                      )}
+                      {tr.evidenceIdentifiers && tr.evidenceIdentifiers.length > 0 && (
+                        <div className="text-emerald-300">
+                          <span className="text-slate-500">Evidence IDs: </span>
+                          {tr.evidenceIdentifiers.join(', ')}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
       </div>
     </div>
   );

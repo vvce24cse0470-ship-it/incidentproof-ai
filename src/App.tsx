@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import {
   Activity,
   BarChart3,
@@ -13,14 +13,29 @@ import {
   UserCheck,
   X,
 } from 'lucide-react';
-import { ApprovalCenterView } from './components/ApprovalCenterView';
-import { DashboardView } from './components/DashboardView';
-import { EvaluationCenterView } from './components/EvaluationCenterView';
-import { InvestigationView } from './components/InvestigationView';
-import { KnowledgeBaseView } from './components/KnowledgeBaseView';
-import { MemoryView } from './components/MemoryView';
-import { WorkspaceView } from './components/WorkspaceView';
 import { UI_COPY } from './i18n';
+
+const ApprovalCenterView = lazy(() =>
+  import('./components/ApprovalCenterView').then((m) => ({ default: m.ApprovalCenterView }))
+);
+const DashboardView = lazy(() =>
+  import('./components/DashboardView').then((m) => ({ default: m.DashboardView }))
+);
+const EvaluationCenterView = lazy(() =>
+  import('./components/EvaluationCenterView').then((m) => ({ default: m.EvaluationCenterView }))
+);
+const InvestigationView = lazy(() =>
+  import('./components/InvestigationView').then((m) => ({ default: m.InvestigationView }))
+);
+const KnowledgeBaseView = lazy(() =>
+  import('./components/KnowledgeBaseView').then((m) => ({ default: m.KnowledgeBaseView }))
+);
+const MemoryView = lazy(() =>
+  import('./components/MemoryView').then((m) => ({ default: m.MemoryView }))
+);
+const WorkspaceView = lazy(() =>
+  import('./components/WorkspaceView').then((m) => ({ default: m.WorkspaceView }))
+);
 import {
   ApprovalRequest,
   AuthStatus,
@@ -34,9 +49,30 @@ import {
   TicketRecord,
 } from './types';
 
+export type ReportExportFormat = 'markdown' | 'json' | 'pdf' | 'csv';
+
+function readStoredPref(key: string, fallback: string): string {
+  try {
+    const val = window.localStorage.getItem(key);
+    return val || fallback;
+  } catch {
+    return fallback;
+  }
+}
+
 export default function App() {
   const [screen, setScreen] = useState<NavScreen>('workspace');
-  const [language, setLanguage] = useState<SupportedLanguage>('en');
+  const [language, setLanguage] = useState<SupportedLanguage>(() => {
+    const stored = readStoredPref('ip_pref_language', 'en');
+    return stored === 'kn' ? 'kn' : 'en';
+  });
+  const [preferredReportFormat, setPreferredReportFormat] = useState<ReportExportFormat>(() => {
+    const stored = readStoredPref('ip_pref_report_format', 'markdown');
+    return ['markdown', 'json', 'pdf', 'csv'].includes(stored) ? (stored as ReportExportFormat) : 'markdown';
+  });
+  const [compactTraceView, setCompactTraceView] = useState<boolean>(
+    () => readStoredPref('ip_pref_compact_trace', 'false') === 'true'
+  );
   const [mobileMenuOpen, setMobileMenuOpen] = useState<boolean>(false);
 
   const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
@@ -79,7 +115,7 @@ export default function App() {
   const refreshAll = useCallback(async () => {
     setSyncError(null);
     try {
-      const [dashRes, labRes, tktRes, invRes, aprRes, authRes, provRes] = await Promise.all([
+      const [dashRes, labRes, tktRes, invRes, aprRes, authRes, provRes, memRes] = await Promise.all([
         fetch('/api/dashboard', { credentials: 'include' }),
         fetch('/api/lab/state', { credentials: 'include' }),
         fetch('/api/tickets', { credentials: 'include' }),
@@ -87,6 +123,7 @@ export default function App() {
         fetch('/api/approvals', { credentials: 'include' }),
         fetch('/api/auth/status', { credentials: 'include' }),
         fetch('/api/provider/status', { credentials: 'include' }),
+        fetch('/api/memory', { credentials: 'include' }),
       ]);
       if (!dashRes.ok || !labRes.ok || !provRes.ok) {
         setSyncError('Backend API sync partially failed. Verify server health and retry.');
@@ -117,6 +154,24 @@ export default function App() {
       if (provRes.ok) {
         setProviderStatus(await provRes.json());
       }
+      if (memRes.ok) {
+        const memData = await memRes.json();
+        const prefs = (memData.preferences || {}) as Record<string, string>;
+        if (!window.localStorage.getItem('ip_pref_language') && (prefs.preferred_language === 'en' || prefs.preferred_language === 'kn')) {
+          setLanguage(prefs.preferred_language);
+          window.localStorage.setItem('ip_pref_language', prefs.preferred_language);
+        }
+        if (prefs.preferred_report_format && ['markdown', 'json', 'pdf', 'csv'].includes(prefs.preferred_report_format)) {
+          const fmt = prefs.preferred_report_format as ReportExportFormat;
+          setPreferredReportFormat(fmt);
+          window.localStorage.setItem('ip_pref_report_format', fmt);
+        }
+        if (prefs.compact_trace_view === 'true' || prefs.compact_trace_view === 'false') {
+          const compact = prefs.compact_trace_view === 'true';
+          setCompactTraceView(compact);
+          window.localStorage.setItem('ip_pref_compact_trace', prefs.compact_trace_view);
+        }
+      }
     } catch (err) {
       setSyncError(err instanceof Error ? err.message : 'Failed to connect to IncidentProof API.');
     } finally {
@@ -144,6 +199,37 @@ export default function App() {
   const handleSelectNav = (id: NavScreen) => {
     setScreen(id);
     setMobileMenuOpen(false);
+  };
+
+  const handleLanguageChange = (nextLang: SupportedLanguage) => {
+    setLanguage(nextLang);
+    try {
+      window.localStorage.setItem('ip_pref_language', nextLang);
+    } catch {
+      // Ignore storage failures
+    }
+    if (authStatus?.authenticated) {
+      fetch('/api/memory/preferences', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'IncidentProof' },
+        body: JSON.stringify({ preferredLanguage: nextLang }),
+      }).catch(() => {});
+    }
+  };
+
+  const handlePreferencesSaved = (prefs: {
+    preferredReportFormat: ReportExportFormat;
+    compactTraceView: boolean;
+  }) => {
+    setPreferredReportFormat(prefs.preferredReportFormat);
+    setCompactTraceView(prefs.compactTraceView);
+    try {
+      window.localStorage.setItem('ip_pref_report_format', prefs.preferredReportFormat);
+      window.localStorage.setItem('ip_pref_compact_trace', prefs.compactTraceView ? 'true' : 'false');
+    } catch {
+      // Ignore storage failures
+    }
   };
 
   return (
@@ -222,7 +308,7 @@ export default function App() {
                     providerStatus.available ? 'text-emerald-400' : 'text-rose-400'
                   }`}
                 >
-                  {providerStatus.available ? 'READY' : 'UNAVAILABLE'}
+                  {providerStatus.available ? copy.sidebar.ready : copy.sidebar.unavailable}
                 </span>
               </div>
               <div className="flex items-center justify-between gap-2">
@@ -235,7 +321,7 @@ export default function App() {
                   onClick={probeProvider}
                   className="text-[10px] font-mono text-sky-400 hover:underline disabled:opacity-50 cursor-pointer shrink-0"
                 >
-                  {probingProvider ? 'Checking...' : 'Check'}
+                  {probingProvider ? copy.sidebar.checking : copy.sidebar.check}
                 </button>
               </div>
               {!providerStatus.available && providerStatus.error && (
@@ -258,19 +344,19 @@ export default function App() {
               <span className="truncate">
                 {authStatus?.authenticated && authStatus.reviewer
                   ? authStatus.reviewer.name
-                  : 'SRE Reviewer Sign In'}
+                  : copy.sidebar.reviewerSignIn}
               </span>
             </span>
             <span className={authStatus?.authenticated ? 'text-emerald-400 font-mono' : 'text-amber-400 font-mono'}>
-              {authStatus?.authenticated ? 'ACTIVE' : 'LOCKED'}
+              {authStatus?.authenticated ? copy.sidebar.active : copy.sidebar.locked}
             </span>
           </button>
 
-          <div className="text-xs text-slate-400">Interface Language</div>
+          <div className="text-xs text-slate-400">{copy.sidebar.interfaceLanguage}</div>
           <div className="flex items-center gap-1 p-1 bg-slate-950 border border-slate-800 rounded-lg">
             <button
               type="button"
-              onClick={() => setLanguage('en')}
+              onClick={() => handleLanguageChange('en')}
               className={`flex-1 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer ${
                 language === 'en' ? 'bg-slate-800 text-slate-100' : 'text-slate-400 hover:text-slate-200'
               }`}
@@ -279,7 +365,7 @@ export default function App() {
             </button>
             <button
               type="button"
-              onClick={() => setLanguage('kn')}
+              onClick={() => handleLanguageChange('kn')}
               className={`flex-1 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer ${
                 language === 'kn' ? 'bg-slate-800 text-slate-100' : 'text-slate-400 hover:text-slate-200'
               }`}
@@ -310,10 +396,10 @@ export default function App() {
             className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-medium rounded-lg border border-slate-700 bg-slate-900 text-slate-200 hover:bg-slate-800 transition-colors cursor-pointer"
           >
             <Download className="w-3.5 h-3.5" />
-            <span>Download Project ZIP</span>
+            <span>{copy.sidebar.downloadZip}</span>
           </button>
           <div className="text-[11px] text-slate-500 font-mono">
-            Corpus: PlatformSRE · HackerRank · Claude · Visa
+            {copy.sidebar.corpus}
           </div>
         </div>
       </aside>
@@ -337,71 +423,85 @@ export default function App() {
             Loading IncidentProof AI telemetry, knowledge index, and provider status...
           </div>
         ) : null}
-        {screen === 'dashboard' && (
-          <DashboardView
-            data={dashboard}
-            labState={labState}
-            investigations={investigations}
-            language={language}
-            onRefreshAll={refreshAll}
-            onNavigate={setScreen}
-            onSelectInvestigation={(inv) => setActiveReport(inv)}
-            onLaunchScenarioInConsole={(prompt, ticketId) => {
-              setPresetRequestDraft({ prompt, ticketId });
-              setScreen('workspace');
-            }}
-          />
-        )}
+        <Suspense
+          fallback={
+            <div className="py-12 text-center text-xs font-mono text-slate-400">
+              Loading view...
+            </div>
+          }
+        >
+          {screen === 'dashboard' && (
+            <DashboardView
+              data={dashboard}
+              labState={labState}
+              investigations={investigations}
+              language={language}
+              onRefreshAll={refreshAll}
+              onNavigate={setScreen}
+              onSelectInvestigation={(inv) => setActiveReport(inv)}
+              onLaunchScenarioInConsole={(prompt, ticketId) => {
+                setPresetRequestDraft({ prompt, ticketId });
+                setScreen('workspace');
+              }}
+            />
+          )}
 
-        {screen === 'workspace' && (
-          <WorkspaceView
-            tickets={tickets}
-            labState={labState}
-            providerStatus={providerStatus}
-            presetDraft={presetRequestDraft}
-            language={language}
-            onClearPresetDraft={() => setPresetRequestDraft(null)}
-            onRefreshAll={refreshAll}
-            onInvestigationComplete={(report) => setActiveReport(report)}
-            onNavigate={setScreen}
-          />
-        )}
+          {screen === 'workspace' && (
+            <WorkspaceView
+              tickets={tickets}
+              labState={labState}
+              providerStatus={providerStatus}
+              presetDraft={presetRequestDraft}
+              language={language}
+              compactTraceView={compactTraceView}
+              onClearPresetDraft={() => setPresetRequestDraft(null)}
+              onRefreshAll={refreshAll}
+              onInvestigationComplete={(report) => setActiveReport(report)}
+              onNavigate={setScreen}
+            />
+          )}
 
-        {screen === 'investigation' && (
-          <InvestigationView
-            report={activeReport}
-            allReports={investigations}
-            labState={labState}
-            approvals={approvals}
-            language={language}
-            onSelectReport={(r) => setActiveReport(r)}
-            onNavigate={setScreen}
-          />
-        )}
+          {screen === 'investigation' && (
+            <InvestigationView
+              report={activeReport}
+              allReports={investigations}
+              labState={labState}
+              approvals={approvals}
+              language={language}
+              preferredReportFormat={preferredReportFormat}
+              compactTraceView={compactTraceView}
+              onSelectReport={(r) => setActiveReport(r)}
+              onNavigate={setScreen}
+            />
+          )}
 
-        {screen === 'approvals' && (
-          <ApprovalCenterView
-            approvals={approvals}
-            outbox={outbox}
-            authStatus={authStatus}
-            language={language}
-            onRefresh={refreshAll}
-            onAuthChange={refreshAuth}
-          />
-        )}
+          {screen === 'approvals' && (
+            <ApprovalCenterView
+              approvals={approvals}
+              outbox={outbox}
+              authStatus={authStatus}
+              language={language}
+              onRefresh={refreshAll}
+              onAuthChange={refreshAuth}
+            />
+          )}
 
-        {screen === 'knowledge_base' && <KnowledgeBaseView language={language} />}
+          {screen === 'knowledge_base' && <KnowledgeBaseView language={language} />}
 
-        {screen === 'evaluation' && <EvaluationCenterView language={language} providerStatus={providerStatus} />}
+          {screen === 'evaluation' && <EvaluationCenterView language={language} providerStatus={providerStatus} />}
 
-        {screen === 'memory' && (
-          <MemoryView
-            language={language}
-            onLanguageChange={setLanguage}
-            onRefreshDashboard={refreshAll}
-            onNavigate={setScreen}
-          />
-        )}
+          {screen === 'memory' && (
+            <MemoryView
+              language={language}
+              preferredReportFormat={preferredReportFormat}
+              compactTraceView={compactTraceView}
+              onLanguageChange={handleLanguageChange}
+              onPreferencesSaved={handlePreferencesSaved}
+              onRefreshDashboard={refreshAll}
+              onNavigate={setScreen}
+            />
+          )}
+        </Suspense>
       </main>
     </div>
   );

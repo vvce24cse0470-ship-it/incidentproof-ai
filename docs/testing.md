@@ -12,15 +12,20 @@ npm test
 # 3. Deterministic benchmark + Adversarial Judge Scenarios A-E (no API key needed)
 npm run benchmark:deterministic
 
-# 4. Limited 4-case live OpenRouter smoke test (requires OPENROUTER_API_KEY)
+# 4. Full 13-case benchmark via local mocked-OpenRouter HTTP harness (no API key needed)
+npm run benchmark:mocked
+
+# 5. Limited 4-case live OpenRouter smoke test (requires OPENROUTER_API_KEY)
 npm run benchmark:smoke
 
-# 5. Full 12-case benchmark (requires OPENROUTER_API_KEY for live cases)
+# 6. Full 13-case benchmark (requires OPENROUTER_API_KEY for live cases)
 npm run benchmark
 
-# 6. Production frontend bundle check
+# 7. Production frontend bundle check (React.lazy + dynamic jsPDF; zero >500kB chunk warnings)
 npm run build
 ```
+
+Both `benchmark:deterministic` and `benchmark:mocked` write machine-readable JSON and human-readable Markdown artifacts to `reports/benchmark-<mode>.json` and `reports/benchmark-<mode>.md`.
 
 ## 2. Test Coverage Matrix
 
@@ -43,7 +48,7 @@ npm run build
 
 ### C. Investigation, Lab & Adversarial Judge Tests (`server/agent/evaluator.ts`, `server/tests/run_tests.ts`)
 - Hybrid RAG indexing (`774` docs, `4,830` chunks) + FTS5 BM25 + TF-IDF Cosine RRF deduplication.
-- All 10 Incident Lab failure scenarios and HTTP `/api/lab/probe/:service` status verification.
+- All 11 Incident Lab failure scenarios (including `memory_pressure`), HTTP `/api/lab/probe/:service` status verification, and `13/13` mocked-OpenRouter end-to-end benchmark execution.
 - Non-mutating sandbox dry-run (`validateAndDryRunRemediation`), 5-point post-fix verification, automatic rollback (`rolled_back`), simulated rollback failure (`rollback_failed`), and multi-service snapshot rollback (`payment-api`, `api-gateway`).
 - Cross-tool contradiction detection (`CONTRA-EDGE-VS-CORE`, `CONTRA-DEPLOY-VS-DBLOCK`) and verified-only memory isolation.
 - Adversarial Judge Mode Scenarios **A–E** (`5/5` passed) and SQLite WAL close/reopen startup recovery (`recoverInterruptedWorkflows`).

@@ -17,4 +17,4 @@ See [../../docs/demo-script.md](../../docs/demo-script.md) for the complete oper
 
 ## Fallback If OpenRouter Free Tier Is Rate-Limited
 
-Run **Adversarial Judge Mode (Scenarios A–E)** and **Run Deterministic Safety Check** directly in **SRE Benchmark Suite**, plus trigger **Model Sim: Quota 429 Error** in **Investigation Console** to prove `failed_safely` escalation without hallucination.
+Run **Adversarial Judge Mode (Scenarios A–E)**, **Run Deterministic Safety Check**, and **Run Mocked OpenRouter Check (13)** directly in **SRE Benchmark Suite**, plus trigger **Model Sim: Quota 429 Error** in **Investigation Console** to prove `failed_safely` escalation without hallucination.

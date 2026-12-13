@@ -65,9 +65,11 @@ Never use a `VITE_` prefix for any secret or API key.
 | `OPENROUTER_BASE_URL` | No | `https://openrouter.ai/api/v1` | OpenRouter API base URL |
 | `OPENROUTER_MODEL` | Yes | `openrouter/free` | Must be `openrouter/free` or a `:free` model |
 | `OPENROUTER_TIMEOUT_MS` | No | `45000` | Per-request timeout in ms |
+| `OPENROUTER_INVESTIGATION_TIME_BUDGET_MS` | No | `180000` | Total OpenRouter investigation wall-clock budget in ms |
 | `REVIEWER_PASSCODE` | Recommended | (secret string) | Protects SRE approval/rollback endpoints |
 | `DB_PATH` | Optional | `./incidentproof.db` | SQLite database file path |
 | `APPROVAL_TTL_MINUTES` | No | `30` | Expiration window for pending approvals |
+| `MANUAL_BASELINE_MINUTES` | No | `28` | Illustrative baseline minutes for time-saved display |
 | `TOOL_TIMEOUT_MS` | No | `8000` | Per-diagnostic-tool deadline in ms |
 
 ---
@@ -77,5 +79,5 @@ Never use a `VITE_` prefix for any secret or API key.
 1. `GET https://<your-app>/api/health` -> verify `status: "ok"`, `aiProvider: "openrouter"`, `configuredModel: "openrouter/free"`.
 2. `GET https://<your-app>/api/provider/status?probe=1` -> verify `available: true` (if `OPENROUTER_API_KEY` is configured).
 3. Open `https://<your-app>/` in a browser -> verify zero console errors and all 7 navigation views load.
-4. Run **Adversarial Judge Mode (A–E)** in **SRE Benchmark Suite** -> confirm `5/5` pass.
+4. Run **Adversarial Judge Mode (A–E)** (`5/5` pass) and **Run Mocked OpenRouter Check (13)** (`13/13` pass) in **SRE Benchmark Suite**.
 5. Verify `POST /api/approvals/APR-TEST/approve` without session cookie returns `HTTP 401`.

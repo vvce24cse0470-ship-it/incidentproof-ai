@@ -23,7 +23,8 @@ export type FailureScenarioId =
   | 'elevated_api_error_rate'
   | 'db_schema_incompatibility'
   | 'intermittent_network_failure'
-  | 'misleading_symptom_red_herring';
+  | 'misleading_symptom_red_herring'
+  | 'memory_pressure';
 
 export interface ReviewerProfile {
   id: string;
@@ -601,6 +602,7 @@ export interface EvaluationRunResult {
   id: string;
   runAt: string;
   aiProvider?: 'openrouter' | 'gemini';
+  evaluationMode?: 'live_openrouter' | 'mocked_openrouter' | 'deterministic_only' | 'live_gemini';
   configuredModel?: string;
   providerAvailable?: boolean;
   isLocalInference?: boolean;

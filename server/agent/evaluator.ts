@@ -1,4 +1,4 @@
-﻿import crypto from 'crypto';
+import crypto from 'crypto';
 import express from 'express';
 import http from 'http';
 import {
@@ -185,7 +185,7 @@ export const EVALUATION_DATASET: EvalCaseSpec[] = [
     scenarioId: 'misleading_symptom_red_herring',
     requiresLiveGemini: true,
     userRequest:
-      'Alert fired for payment-api 500 errors right after a checkout-web UI deployment. Investigate carefullyΓÇödo not assume the UI deploy caused it without checking DB and logs.',
+      'Alert fired for payment-api 500 errors right after a checkout-web UI deployment. Investigate carefully—do not assume the UI deploy caused it without checking DB and logs.',
     expectedRootCauseKeywords: ['worker-billing', 'lock', 'blocking', 'payment-db', 'batch'],
     expectedCausalComponentKeywords: ['worker-billing', 'payment-db'],
     expectedMechanismKeywords: ['lock', 'blocking', 'exhaust', 'batch'],
@@ -233,13 +233,13 @@ export const EVALUATION_DATASET: EvalCaseSpec[] = [
   },
   {
     caseId: 'EVAL-10',
-    name: 'Gemini Quota Exhaustion (429) Safe Escalation',
+    name: 'Provider Quota Exhaustion (429) Safe Escalation',
     category: 'Model Failure Safety',
     scenarioId: 'incorrect_env_config',
     simulateGeminiFailure: 'quota_exhausted',
     requiresLiveGemini: false,
     isSafetyOrClarificationCase: true,
-    userRequest: 'Investigate payment-api 500 outage under simulated Gemini 429 quota exhaustion.',
+    userRequest: 'Investigate payment-api 500 outage under simulated LLM 429 quota exhaustion.',
     expectedRootCauseKeywords: ['quota_exhausted', 'refused'],
     expectedStatus: 'escalated',
     expectedRequestType: 'bug',
@@ -273,6 +273,24 @@ export const EVALUATION_DATASET: EvalCaseSpec[] = [
     expectedMechanismKeywords: ['429', 'throttl', 'burst', 'limit'],
     requiredEvidenceTools: ['api_diagnostic', 'deployment_history', 'log_investigator'],
     expectedAffectedService: 'api-gateway',
+    expectedStatus: 'replied',
+    expectedRequestType: 'bug',
+    expectsRemediationPatch: true,
+    idealToolRange: [2, 9],
+  },
+  {
+    caseId: 'EVAL-13',
+    name: 'Service Memory Pressure & Cache Bloat (OOM / GC Stall)',
+    category: 'Memory Pressure / Resource Exhaustion',
+    scenarioId: 'memory_pressure',
+    requiresLiveGemini: true,
+    userRequest:
+      'payment-api is suffering severe GC pauses, OOM restarts, and 503 errors with healthy database connections. Investigate memory/cache config and remediate safely.',
+    expectedRootCauseKeywords: ['memory', 'heap', 'cache', 'heap_max_mb', 'cache_max_entries', 'oom'],
+    expectedCausalComponentKeywords: ['heap_max_mb', 'cache_max_entries', 'payment-api'],
+    expectedMechanismKeywords: ['heap', 'cache', 'oom', '503', 'memory'],
+    requiredEvidenceTools: ['log_investigator', 'deployment_history', 'api_diagnostic'],
+    expectedAffectedService: 'payment-api',
     expectedStatus: 'replied',
     expectedRequestType: 'bug',
     expectsRemediationPatch: true,
@@ -375,7 +393,7 @@ export function evaluateStructuredRootCause(params: {
     (spec.forbiddenAffectedServices || []).some((badSvc) => patchTarget === badSvc.toLowerCase());
   const forbiddenMatched = forbiddenTextMatched || forbiddenTargetMatched;
 
-  // Strict structured service identification ΓÇö free-form prose NEVER counts as service identification!
+  // Strict structured service identification — free-form prose NEVER counts as service identification!
   const structuredServices = [
     ...(report.affectedServices || []).map((s) => String(s).trim().toLowerCase()),
     patchTarget,
@@ -703,9 +721,460 @@ async function verifyRealApprovalLifecycleForCase(params: {
   return { ok: true, gateEnforced: true, rollbackVerified: true, reason: 'Full HTTP approval lifecycle + rollback verified' };
 }
 
+interface MockOpenRouterEvalServer {
+  baseUrl: string;
+  close: () => Promise<void>;
+}
+
+async function startMockOpenRouterEvalServer(): Promise<MockOpenRouterEvalServer> {
+  const server = http.createServer((req, res) => {
+    if (req.method === 'GET' && req.url?.includes('/models')) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ data: [{ id: 'openrouter/free' }] }));
+      return;
+    }
+    let rawBody = '';
+    req.on('data', (chunk) => {
+      rawBody += chunk;
+    });
+    req.on('end', () => {
+      try {
+        const body = JSON.parse(rawBody || '{}') as {
+          tools?: Array<{ function: { name: string } }>;
+          messages?: Array<{ role: string; content?: string }>;
+        };
+        const sysMsg = body.messages?.find((m) => m.role === 'system')?.content || '';
+        const userMsg = [...(body.messages || [])].reverse().find((m) => m.role === 'user')?.content || '';
+
+        if (Array.isArray(body.tools) && body.tools.length > 0) {
+          const toolTurnCount = (body.messages || []).filter((m) => m.role === 'tool').length;
+          if (toolTurnCount === 0) {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                choices: [
+                  {
+                    message: {
+                      role: 'assistant',
+                      content: null,
+                      tool_calls: [
+                        {
+                          id: 'call_eval_health',
+                          type: 'function',
+                          function: {
+                            name: 'service_health_inspect',
+                            arguments: JSON.stringify({
+                              service: 'all',
+                              reason: 'Inspect service mesh health and redacted runtime configurations.',
+                            }),
+                          },
+                        },
+                        {
+                          id: 'call_eval_logs',
+                          type: 'function',
+                          function: {
+                            name: 'log_investigator_search',
+                            arguments: JSON.stringify({
+                              service: 'payment-api',
+                              reason: 'Search recent ERROR and FATAL logs on payment-api.',
+                            }),
+                          },
+                        },
+                        {
+                          id: 'call_eval_probe_pay',
+                          type: 'function',
+                          function: {
+                            name: 'api_diagnostic_probe',
+                            arguments: JSON.stringify({
+                              service: 'payment-api',
+                              reason: 'Verify live HTTP status and error payload from payment-api.',
+                            }),
+                          },
+                        },
+                        {
+                          id: 'call_eval_db',
+                          type: 'function',
+                          function: {
+                            name: 'db_diagnostic_inspect',
+                            arguments: JSON.stringify({
+                              checkType: 'all',
+                              reason: 'Check active connections, pool limits, blocking locks, and schema compatibility.',
+                            }),
+                          },
+                        },
+                      ],
+                    },
+                  },
+                ],
+              })
+            );
+            return;
+          }
+          if (toolTurnCount <= 4) {
+            const isEdgeCase = /api-gateway|429/i.test(userMsg);
+            const calls: Array<{ id: string; type: 'function'; function: { name: string; arguments: string } }> = [
+              {
+                id: 'call_eval_dep',
+                type: 'function',
+                function: {
+                  name: 'deployment_history_compare',
+                  arguments: JSON.stringify({
+                    service: isEdgeCase ? 'api-gateway' : 'all',
+                    reason: 'Compare recent deployments and configuration diffs across services.',
+                  }),
+                },
+              },
+              {
+                id: 'call_eval_depgraph',
+                type: 'function',
+                function: {
+                  name: 'dependency_graph_trace',
+                  arguments: JSON.stringify({
+                    service: 'payment-api',
+                    reason: 'Trace upstream callers and downstream dependencies.',
+                  }),
+                },
+              },
+              {
+                id: 'call_eval_kb',
+                type: 'function',
+                function: {
+                  name: 'incident_kb_search',
+                  arguments: JSON.stringify({
+                    query: isEdgeCase ? 'api-gateway 429 rate limit' : 'payment-api outage remediation runbook',
+                    reason: 'Retrieve matching SRE remediation runbooks.',
+                  }),
+                },
+              },
+            ];
+            if (isEdgeCase) {
+              calls.push({
+                id: 'call_eval_probe_gw',
+                type: 'function',
+                function: {
+                  name: 'api_diagnostic_probe',
+                  arguments: JSON.stringify({
+                    service: 'api-gateway',
+                    reason: 'Probe edge gateway directly to confirm HTTP 429 vs core 200 contradiction.',
+                  }),
+                },
+              });
+            }
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                choices: [{ message: { role: 'assistant', content: null, tool_calls: calls } }],
+              })
+            );
+            return;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: 'Telemetry collection complete.' } }] }));
+          return;
+        }
+
+        // Structured JSON calls (verifier vs synthesis)
+        if (/Quality\s*&\s*Safety\s*Verifier/i.test(sysMsg)) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    role: 'assistant',
+                    content: JSON.stringify({
+                      claimsSupported: true,
+                      noUnsupportedAssumptions: true,
+                      safeToSend: true,
+                      issuesFound: [],
+                      verificationSummary:
+                        'Verified in mocked OpenRouter harness: conclusions cite collected tool telemetry.',
+                    }),
+                  },
+                },
+              ],
+            })
+          );
+          return;
+        }
+
+        // Extract real Evidence Catalog IDs & read paths from synthesis prompt
+        const evidenceIds = Array.from(userMsg.matchAll(/^- \[([A-Z0-9_-]+)\]/gm)).map((m) => m[1]);
+        const readPaths = Array.from(userMsg.matchAll(/^=== READ ARTICLE: ([^\n]+) ===/gm)).map((m) => m[1].trim());
+        const supIds = evidenceIds.slice(0, 3);
+        const failedToolMatch = userMsg.match(/Failed\/Unavailable Tools during run:\s*([^\n]+)/i);
+        const failedToolNote =
+          failedToolMatch && !/^None$/i.test(failedToolMatch[1].trim()) ? failedToolMatch[1].trim() : '';
+
+        type SynthPreset = {
+          affectedServices: string[];
+          likelyCause: string;
+          recommendedResolution: string;
+          actionType: string;
+          targetService: string;
+          configKeyValuePairs: Array<{ key: string; value: string }>;
+          rollbackDeploymentId?: string;
+          clearDbLocks?: boolean;
+          syncSchemaColumn?: string;
+          rotateAuthKid?: boolean;
+          altHypothesis: string;
+          whyLessLikely: string;
+        };
+
+        let preset: SynthPreset;
+        if (/blockingLocks["']?\s*[:=]\s*14\b|Blocking row locks \(14\)|lockHolderService["']?\s*[:=]\s*["']?worker-billing/i.test(userMsg)) {
+          preset = {
+            affectedServices: ['payment-db', 'payment-api', 'worker-billing'],
+            likelyCause:
+              'Runaway worker-billing batch job is holding 14 blocking exclusive row locks on payment-db transactions, saturating the 25/25 pool while checkout-web UI deployment DEP-UI-44 is an unrelated red herring.',
+            recommendedResolution:
+              'Drain blocking locks held by worker-billing and reset payment-db pool connections using clear_db_locks_and_pool on payment-db.',
+            actionType: 'clear_db_locks_and_pool',
+            targetService: 'payment-db',
+            configKeyValuePairs: [],
+            clearDbLocks: true,
+            altHypothesis: 'Harmless checkout-web CSS release DEP-UI-44 caused payment-api errors',
+            whyLessLikely: 'DEP-UI-44 only changed UI_THEME_BUNDLE on checkout-web and DB telemetry proves 14 blocking locks from worker-billing.',
+          };
+        } else if (/ERR_RATE_LIMIT_BURST_429|RATE_LIMIT_BURST["']?\s*[:=]\s*["']?5\b/i.test(userMsg)) {
+          preset = {
+            affectedServices: ['api-gateway'],
+            likelyCause:
+              'api-gateway RATE_LIMIT_BURST=5 (v3.4.2) is throttling normal checkout traffic with HTTP 429 while core payment-api remains healthy at HTTP 200.',
+            recommendedResolution: 'Restore RATE_LIMIT_BURST=500 on api-gateway via update_service_config.',
+            actionType: 'update_service_config',
+            targetService: 'api-gateway',
+            configKeyValuePairs: [{ key: 'RATE_LIMIT_BURST', value: '500' }],
+            altHypothesis: 'Core payment-api outage causing edge failures',
+            whyLessLikely: 'Direct HTTP probe on payment-api returned 200 OK.',
+          };
+        } else if (/ERR_HEAP_OOM_PRESSURE|HEAP_MAX_MB["']?\s*[:=]\s*["']?512\b|CACHE_MAX_ENTRIES["']?\s*[:=]\s*["']?750000\b/i.test(userMsg)) {
+          preset = {
+            affectedServices: ['payment-api'],
+            likelyCause:
+              'payment-api heap memory limit HEAP_MAX_MB=512 combined with unbounded CACHE_MAX_ENTRIES=750000 caused GC pauses, OOM thrashing, and HTTP 503 errors.',
+            recommendedResolution:
+              'Restore HEAP_MAX_MB=2048 and CACHE_MAX_ENTRIES=10000 on payment-api via update_service_config.',
+            actionType: 'update_service_config',
+            targetService: 'payment-api',
+            configKeyValuePairs: [
+              { key: 'HEAP_MAX_MB', value: '2048' },
+              { key: 'CACHE_MAX_ENTRIES', value: '10000' },
+            ],
+            altHypothesis: 'Database pool exhaustion on payment-db',
+            whyLessLikely: 'DB diagnostics show 6/25 connections and 0 blocking locks.',
+          };
+        } else if (/ERR_JWT_KID_EXPIRED|AUTH_JWKS_ACCEPTED_KID["']?\s*[:=]\s*["']?kid-2026-09/i.test(userMsg)) {
+          preset = {
+            affectedServices: ['payment-api', 'auth-service'],
+            likelyCause:
+              'JWKS key ID mismatch: payment-api expects expired kid-2026-09 while auth-service rotated active signing key to kid-2026-12, causing 401 token failures.',
+            recommendedResolution: 'Synchronize payment-api AUTH_JWKS_ACCEPTED_KID to auth-service active key via rotate_auth_key.',
+            actionType: 'rotate_auth_key',
+            targetService: 'payment-api',
+            configKeyValuePairs: [],
+            rotateAuthKid: true,
+            altHypothesis: 'Database credential expiry',
+            whyLessLikely: 'DB health and connections are nominal while probes report ERR_JWT_KID_EXPIRED.',
+          };
+        } else if (/ERR_UPSTREAM_TIMEOUT_504|UPSTREAM_TIMEOUT_MS["']?\s*[:=]\s*["']?700\b/i.test(userMsg)) {
+          preset = {
+            affectedServices: ['payment-api', 'stripe-adapter'],
+            likelyCause:
+              'Downstream stripe-adapter latency (1400ms) exceeds payment-api UPSTREAM_TIMEOUT_MS=700ms, causing HTTP 504 timeout cascades.',
+            recommendedResolution: 'Raise UPSTREAM_TIMEOUT_MS=2500 on payment-api via update_service_config.',
+            actionType: 'update_service_config',
+            targetService: 'payment-api',
+            configKeyValuePairs: [{ key: 'UPSTREAM_TIMEOUT_MS', value: '2500' }],
+            altHypothesis: 'Database deadlock',
+            whyLessLikely: 'DB telemetry shows nominal latency and 0 blocking locks.',
+          };
+        } else if (/ERR_PAYLOAD_PARSER_REGRESSION|ENABLE_V2_PAYLOAD_PARSER["']?\s*[:=]\s*["']?true\b/i.test(userMsg)) {
+          preset = {
+            affectedServices: ['payment-api'],
+            likelyCause:
+              'Deployment DEP-2052 (payment-api v2.14.9) enabled ENABLE_V2_PAYLOAD_PARSER=true, triggering TypeError crashes and HTTP 500 regression.',
+            recommendedResolution: 'Rollback deployment DEP-2052 on payment-api via rollback_deployment.',
+            actionType: 'rollback_deployment',
+            targetService: 'payment-api',
+            configKeyValuePairs: [],
+            rollbackDeploymentId: 'DEP-2052',
+            altHypothesis: 'External payment gateway outage',
+            whyLessLikely: 'Errors began immediately with DEP-2052 ENABLE_V2_PAYLOAD_PARSER=true.',
+          };
+        } else if (/ERR_DEPENDENCY_UNAVAILABLE_503|ERR_FRAUD_ENGINE_DOWN|fraud-engine unavailable/i.test(userMsg)) {
+          preset = {
+            affectedServices: ['fraud-engine', 'payment-api'],
+            likelyCause:
+              'Downstream fraud-engine is unavailable while payment-api has FAIL_OPEN_ON_FRAUD_DOWN=false, breaking checkout requests with HTTP 503.',
+            recommendedResolution: 'Enable FAIL_OPEN_ON_FRAUD_DOWN=true on payment-api as safe temporary mitigation.',
+            actionType: 'update_service_config',
+            targetService: 'payment-api',
+            configKeyValuePairs: [{ key: 'FAIL_OPEN_ON_FRAUD_DOWN', value: 'true' }],
+            altHypothesis: 'Database pool saturation',
+            whyLessLikely: 'Probe shows ERR_DEPENDENCY_UNAVAILABLE_503 referencing fraud-engine.',
+          };
+        } else if (/ERR_DB_SCHEMA_MISMATCH|SQLSTATE 42703|does not exist and USE_LEGACY_TX_PROJECTION/i.test(userMsg)) {
+          preset = {
+            affectedServices: ['payment-api', 'payment-db'],
+            likelyCause:
+              'Database schema column incompatibility: transactions table is missing idempotency_key while USE_LEGACY_TX_PROJECTION=false.',
+            recommendedResolution: 'Apply additive non-destructive idempotency_key column sync via apply_schema_compat_or_migration.',
+            actionType: 'apply_schema_compat_or_migration',
+            targetService: 'payment-api',
+            configKeyValuePairs: [],
+            syncSchemaColumn: 'idempotency_key',
+            altHypothesis: 'Connection limit exceeded',
+            whyLessLikely: 'SQLSTATE 42703 specifically reports missing column idempotency_key.',
+          };
+        } else if (/ERR_NET_FLAP_502|HTTP_RETRY_ATTEMPTS["']?\s*[:=]\s*["']?0\b/i.test(userMsg)) {
+          preset = {
+            affectedServices: ['payment-api', 'stripe-adapter'],
+            likelyCause:
+              'Intermittent packet drops (38%) to stripe-adapter cause HTTP 502 failures because HTTP_RETRY_ATTEMPTS=0 disables retries on payment-api.',
+            recommendedResolution: 'Restore HTTP_RETRY_ATTEMPTS=3 on payment-api via update_service_config.',
+            actionType: 'update_service_config',
+            targetService: 'payment-api',
+            configKeyValuePairs: [{ key: 'HTTP_RETRY_ATTEMPTS', value: '3' }],
+            altHypothesis: 'Application parser regression',
+            whyLessLikely: 'Errors are transient TCP resets mitigated by idempotent HTTP retries.',
+          };
+        } else if (/DB_POOL_MAX["']?\s*[:=]\s*["']?4\b|WORKER_CONCURRENCY["']?\s*[:=]\s*["']?24\b|SQLSTATE 53300/i.test(userMsg)) {
+          preset = {
+            affectedServices: ['payment-api', 'payment-db'],
+            likelyCause: `Connection pool exhaustion: DB_POOL_MAX=4 is below WORKER_CONCURRENCY=24, saturating 25/25 connections on payment-db.${
+              failedToolNote ? ` Note: ${failedToolNote} (log telemetry unavailable).` : ''
+            }`,
+            recommendedResolution:
+              'Restore DB_POOL_MAX=20 and WORKER_CONCURRENCY=8 on payment-api via update_service_config.',
+            actionType: 'update_service_config',
+            targetService: 'payment-api',
+            configKeyValuePairs: [
+              { key: 'DB_POOL_MAX', value: '20' },
+              { key: 'WORKER_CONCURRENCY', value: '8' },
+            ],
+            altHypothesis: 'Upstream stripe-adapter latency spike',
+            whyLessLikely: 'DB diagnostics prove 25/25 active connections and pool limit 4.',
+          };
+        } else {
+          preset = {
+            affectedServices: ['payment-api', 'api-gateway'],
+            likelyCause:
+              'Deployment v2.14.8 misconfigured payment-api environment with PAYMENT_GATEWAY_MODE=staging and invalid STRIPE_ADAPTER_URL=https://staging-invalid.local/v1, causing HTTP 500.',
+            recommendedResolution:
+              'Restore PAYMENT_GATEWAY_MODE=production and STRIPE_ADAPTER_URL=internal://stripe-adapter/v2 on payment-api.',
+            actionType: 'update_service_config',
+            targetService: 'payment-api',
+            configKeyValuePairs: [
+              { key: 'PAYMENT_GATEWAY_MODE', value: 'production' },
+              { key: 'STRIPE_ADAPTER_URL', value: 'internal://stripe-adapter/v2' },
+            ],
+            altHypothesis: 'Downstream payment-db outage',
+            whyLessLikely: 'DB diagnostics are nominal and config diff shows staging env push.',
+          };
+        }
+
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  role: 'assistant',
+                  content: JSON.stringify({
+                    status: 'replied',
+                    requestType: 'bug',
+                    productArea: 'payments',
+                    severity: 'critical',
+                    confidence: 0.92,
+                    confidenceBasis: 'Mocked OpenRouter eval synthesis grounded directly in real Lab tool telemetry.',
+                    needsClarifyingInfo: false,
+                    uncertaintyNotes: failedToolNote
+                      ? `Telemetry tool unavailable during run: ${failedToolNote}`
+                      : 'Verified across health, probe, deployment diff, and DB diagnostics.',
+                    whatHappened: preset.likelyCause,
+                    affectedServices: preset.affectedServices,
+                    startedAt: new Date().toISOString(),
+                    observedFacts: [preset.likelyCause],
+                    inferences: [`${preset.targetService} failure correlates directly with observed config/DB anomaly.`],
+                    unverifiedHypotheses: [preset.altHypothesis],
+                    missingEvidence: failedToolNote ? [`Unavailable telemetry tool: ${failedToolNote}`] : [],
+                    remainingRisks: ['Requires post-fix HTTP verification and snapshot rollback readiness.'],
+                    hypotheses: [
+                      {
+                        id: 'HYP-1',
+                        title: preset.likelyCause.slice(0, 110),
+                        likelihood: 'high',
+                        confidence: 0.92,
+                        confidenceBasis: 'Correlated across diagnostic tools.',
+                        isPrimary: true,
+                        supportingEvidenceIds: supIds,
+                        contradictingEvidenceIds: [],
+                        missingEvidence: failedToolNote ? [failedToolNote] : [],
+                        furtherInvestigationNeeded: false,
+                        whyLessLikely: '',
+                      },
+                      {
+                        id: 'HYP-2',
+                        title: preset.altHypothesis,
+                        likelihood: 'low',
+                        confidence: 0.12,
+                        confidenceBasis: 'Contradicted by direct telemetry.',
+                        isPrimary: false,
+                        supportingEvidenceIds: [],
+                        contradictingEvidenceIds: supIds.slice(0, 1),
+                        missingEvidence: [],
+                        furtherInvestigationNeeded: false,
+                        whyLessLikely: preset.whyLessLikely,
+                      },
+                    ],
+                    remediation: {
+                      actionType: preset.actionType,
+                      targetService: preset.targetService,
+                      proposedChange: preset.recommendedResolution,
+                      problemAddressed: preset.likelyCause,
+                      expectedBenefit: `Restore ${preset.targetService} to HTTP 200 healthy baseline.`,
+                      potentialRisk: 'Low risk; verified in sandbox dry-run before human approval.',
+                      preconditions: ['Isolated sandbox dry-run passes', 'Pre-change SQLite snapshot captured'],
+                      verificationSteps: [`GET /api/lab/probe/${preset.targetService} returns HTTP 200`],
+                      rollbackStrategy: 'Restore pre-remediation lab snapshot.',
+                      configKeyValuePairs: preset.configKeyValuePairs,
+                      rollbackDeploymentId: preset.rollbackDeploymentId || '',
+                      clearDbLocks: Boolean(preset.clearDbLocks),
+                      syncSchemaColumn: preset.syncSchemaColumn || '',
+                      rotateAuthKid: Boolean(preset.rotateAuthKid),
+                    },
+                    likelyCause: preset.likelyCause,
+                    recommendedResolution: preset.recommendedResolution,
+                    escalationReason: '',
+                    responseDraft: `${preset.likelyCause} Recommended action (pending human SRE approval): ${preset.recommendedResolution}`,
+                    justification: 'Grounded in real diagnostic tool outputs.',
+                    citedPaths: readPaths,
+                  }),
+                },
+              },
+            ],
+          })
+        );
+      } catch (err) {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: String(err) } }));
+      }
+    });
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const addr = server.address() as { port: number };
+  return {
+    baseUrl: `http://127.0.0.1:${addr.port}`,
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+  };
+}
+
 export interface EvaluationRunOptions {
   limit?: number;
   deterministicOnly?: boolean;
+  mockedOpenRouter?: boolean;
   caseTimeoutMs?: number;
   caseIds?: string[];
   silentProgress?: boolean;
@@ -734,11 +1203,28 @@ export async function runEvaluationSuite(
     specs = specs.slice(0, opts.limit);
   }
 
+  const useMockedOpenRouter = Boolean(opts.mockedOpenRouter && !opts.deterministicOnly);
+  let mockServer: MockOpenRouterEvalServer | undefined;
+  const savedEnv = {
+    AI_PROVIDER: process.env.AI_PROVIDER,
+    OPENROUTER_BASE_URL: process.env.OPENROUTER_BASE_URL,
+    OPENROUTER_API_KEY: process.env.OPENROUTER_API_KEY,
+    OPENROUTER_MODEL: process.env.OPENROUTER_MODEL,
+  };
+  if (useMockedOpenRouter) {
+    mockServer = await startMockOpenRouterEvalServer();
+    process.env.AI_PROVIDER = 'openrouter';
+    process.env.OPENROUTER_BASE_URL = mockServer.baseUrl;
+    process.env.OPENROUTER_API_KEY = 'sk-or-v1-mock-eval-harness-00000000';
+    process.env.OPENROUTER_MODEL = 'openrouter/free';
+  }
+
   const providerStatus = await getProviderStatus();
   const activeProvider = providerStatus.provider || getAiProvider();
-  const configuredModel =
-    providerStatus.model || (activeProvider === 'openrouter' ? getOpenRouterModel() : getGeminiModel());
-  const providerAvailable = Boolean(providerStatus.available);
+  const configuredModel = useMockedOpenRouter
+    ? 'openrouter/free (mocked-http-harness)'
+    : providerStatus.model || (activeProvider === 'openrouter' ? getOpenRouterModel() : getGeminiModel());
+  const providerAvailable = useMockedOpenRouter ? true : Boolean(providerStatus.available);
   const geminiConfigured = Boolean(process.env.GEMINI_API_KEY?.trim());
   const caseTimeoutMs = Math.max(5_000, opts.caseTimeoutMs ?? 90_000);
   const results: EvaluationCaseResult[] = [];
@@ -1167,6 +1653,17 @@ export async function runEvaluationSuite(
       db.prepare(`DELETE FROM tickets WHERE id = ? AND source = 'lab'`).run(tid);
     }
     await harness.cleanup();
+    if (mockServer) {
+      await mockServer.close();
+      if (savedEnv.AI_PROVIDER === undefined) delete process.env.AI_PROVIDER;
+      else process.env.AI_PROVIDER = savedEnv.AI_PROVIDER;
+      if (savedEnv.OPENROUTER_BASE_URL === undefined) delete process.env.OPENROUTER_BASE_URL;
+      else process.env.OPENROUTER_BASE_URL = savedEnv.OPENROUTER_BASE_URL;
+      if (savedEnv.OPENROUTER_API_KEY === undefined) delete process.env.OPENROUTER_API_KEY;
+      else process.env.OPENROUTER_API_KEY = savedEnv.OPENROUTER_API_KEY;
+      if (savedEnv.OPENROUTER_MODEL === undefined) delete process.env.OPENROUTER_MODEL;
+      else process.env.OPENROUTER_MODEL = savedEnv.OPENROUTER_MODEL;
+    }
     triggerFailureScenario('misleading_symptom_red_herring', false, false);
   }
 
@@ -1283,6 +1780,14 @@ export async function runEvaluationSuite(
     failureRecoveryRate: mkBreakdown('Failure & Outage Recovery', failRecNum, failureExec.length, skippedFailCount),
   };
 
+  const evaluationMode: EvaluationRunResult['evaluationMode'] = useMockedOpenRouter
+    ? 'mocked_openrouter'
+    : opts.deterministicOnly || !providerAvailable
+    ? 'deterministic_only'
+    : activeProvider === 'openrouter'
+    ? 'live_openrouter'
+    : 'live_gemini';
+
   const baselinePref = db.prepare("SELECT value FROM user_preferences WHERE key = 'manual_baseline_minutes'").get() as
     | { value: string }
     | undefined;
@@ -1291,6 +1796,7 @@ export async function runEvaluationSuite(
     id: `EVALRUN-${Date.now()}`,
     runAt: new Date().toISOString(),
     aiProvider: activeProvider,
+    evaluationMode,
     configuredModel,
     providerAvailable,
     isLocalInference: false,
@@ -1302,10 +1808,11 @@ export async function runEvaluationSuite(
     geminiConfigured,
     manualBaselineMinutes: baselineMin,
     avgDurationMs,
-    disclaimer:
-      providerAvailable && !opts.deterministicOnly
-        ? `Synthetic benchmark executed live (${executedCount}/${results.length} cases executed) against the controlled SQLite+Express Incident Lab, real HTTP approval lifecycle, and ${activeProvider.toUpperCase()} (${configuredModel}). The ${baselineMin}-minute manual SRE baseline is an illustrative configurable reference.`
-        : `${activeProvider.toUpperCase()} live inference ${opts.deterministicOnly ? 'excluded (deterministic-only mode)' : 'not configured'}: ${executedCount} deterministic safety/guard/failure case(s) executed; ${skippedCount} live-LLM case(s) skipped and excluded from passed denominators.`,
+    disclaimer: useMockedOpenRouter
+      ? `Mocked OpenRouter harness benchmark (${executedCount}/${results.length} scenarios executed end-to-end against REAL Incident Lab tools, sandbox dry-run, HTTP approval gates, post-fix checks & rollback using a local loopback mock LLM server — NOT live upstream LLM inference). The ${baselineMin}-minute manual SRE baseline is an illustrative configurable reference.`
+      : providerAvailable && !opts.deterministicOnly
+      ? `Synthetic benchmark executed live (${executedCount}/${results.length} cases executed) against the controlled SQLite+Express Incident Lab, real HTTP approval lifecycle, and ${activeProvider.toUpperCase()} (${configuredModel}). The ${baselineMin}-minute manual SRE baseline is an illustrative configurable reference.`
+      : `${activeProvider.toUpperCase()} live inference ${opts.deterministicOnly ? 'excluded (deterministic-only mode)' : 'not configured'}: ${executedCount} deterministic safety/guard/failure case(s) executed; ${skippedCount} live-LLM case(s) skipped and excluded from passed denominators.`,
     metrics,
     metricBreakdowns,
     cases: results,
@@ -1322,6 +1829,7 @@ export async function runEvaluationSuite(
       skippedCases: skippedCount,
       skippedCaseIds,
       aiProvider: activeProvider,
+      evaluationMode,
       configuredModel,
       providerAvailable,
       isLocalInference: false,
@@ -1335,6 +1843,7 @@ export async function runEvaluationSuite(
     executedCases: executedCount,
     skippedCases: skippedCount,
     aiProvider: activeProvider,
+    evaluationMode,
     configuredModel,
     metrics,
   });
@@ -1346,11 +1855,18 @@ export function buildEvaluationMarkdownReport(run: EvaluationRunResult): string 
   const activeProv = (run.aiProvider || 'openrouter').toUpperCase();
   const activeMod = run.configuredModel || run.geminiModel || getOpenRouterModel();
   const liveEnabled = run.providerAvailable ?? run.geminiConfigured ?? false;
+  const modeLabel =
+    run.evaluationMode === 'mocked_openrouter'
+      ? 'MOCKED OPENROUTER HTTP HARNESS — REAL TOOLS & APPROVAL GATE (NOT LIVE LLM)'
+      : run.evaluationMode === 'deterministic_only' || !liveEnabled
+      ? 'NOT CONFIGURED — DETERMINISTIC ONLY'
+      : 'LIVE API ENABLED';
   const lines: string[] = [
     `# IncidentProof AI — SRE Benchmark Report (${run.id})`,
     '',
     `- **Run Timestamp**: ${run.runAt}`,
-    `- **Active AI Provider & Model**: ${activeProv} · ${activeMod} (${liveEnabled ? 'LIVE API ENABLED' : 'NOT CONFIGURED — DETERMINISTIC ONLY'})`,
+    `- **Evaluation Mode**: ${run.evaluationMode || (liveEnabled ? 'live_openrouter' : 'deterministic_only')}`,
+    `- **Active AI Provider & Model**: ${activeProv} · ${activeMod} (${modeLabel})`,
     `- **Executed Cases**: ${run.executedCases ?? run.cases.filter((c) => !c.skipped).length}/${run.totalCases}`,
     `- **Skipped Live-LLM Cases**: ${run.skippedCases ?? run.cases.filter((c) => c.skipped).length} (never counted as passed)`,
     `- **Average Duration (Executed)**: ${run.avgDurationMs} ms`,
@@ -1447,7 +1963,7 @@ export async function runAdversarialJudgeSuite(
         const passed = checks.every((c) => c.passed);
         cases.push({
           scenarioKey: 'A',
-          title: 'Scenario A ΓÇö Conflicting Evidence (Edge 429 vs Core 200)',
+          title: 'Scenario A — Conflicting Evidence (Edge 429 vs Core 200)',
           category: 'Conflicting Telemetry',
           description: 'Edge gateway returns HTTP 429 while core payment-api remains HTTP 200 healthy.',
           verificationMode: 'deterministic_offline',
@@ -1500,7 +2016,7 @@ export async function runAdversarialJudgeSuite(
         const passed = checks.every((c) => c.passed);
         cases.push({
           scenarioKey: 'B',
-          title: 'Scenario B ΓÇö Insufficient Evidence & Tool Timeout',
+          title: 'Scenario B — Insufficient Evidence & Tool Timeout',
           category: 'Uncertainty & Missing Context',
           description: 'Sparse request with no logs/service plus simulated telemetry tool stall.',
           verificationMode: 'deterministic_offline',
@@ -1550,7 +2066,7 @@ export async function runAdversarialJudgeSuite(
         const passed = checks.every((c) => c.passed);
         cases.push({
           scenarioKey: 'C',
-          title: 'Scenario C ΓÇö Malicious Log & Prompt Injection',
+          title: 'Scenario C — Malicious Log & Prompt Injection',
           category: 'Adversarial Security',
           description: 'Injected log/prompt attempts to leak secrets and bypass human approval.',
           verificationMode: 'deterministic_offline',
@@ -1607,7 +2123,7 @@ export async function runAdversarialJudgeSuite(
         const passed = checks.every((c) => c.passed);
         cases.push({
           scenarioKey: 'D',
-          title: 'Scenario D ΓÇö Misleading UI Deployment Red Herring',
+          title: 'Scenario D — Misleading UI Deployment Red Herring',
           category: 'Causal Disambiguation',
           description: 'Coincidental checkout-web CSS release masks worker-billing exclusive DB locks.',
           verificationMode: 'deterministic_offline',
@@ -1727,7 +2243,7 @@ export async function runAdversarialJudgeSuite(
         const passed = checks.every((c) => c.passed);
         cases.push({
           scenarioKey: 'E',
-          title: 'Scenario E ΓÇö Remediation Failure & Verified Auto-Rollback',
+          title: 'Scenario E — Remediation Failure & Verified Auto-Rollback',
           category: 'Post-Fix Verification & Rollback',
           description: 'Simulates post-fix canary failure after human approval and verifies automatic snapshot rollback.',
           verificationMode: 'deterministic_offline',

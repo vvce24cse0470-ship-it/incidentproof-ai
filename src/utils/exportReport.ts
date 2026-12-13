@@ -1,4 +1,3 @@
-import { jsPDF } from 'jspdf';
 import { ApprovalRequest, InvestigationReport } from '../types';
 
 export function formatQualitativeConfidence(
@@ -105,7 +104,7 @@ export function downloadReportCsv(report: InvestigationReport): void {
   URL.revokeObjectURL(url);
 }
 
-export function downloadReportPdf(report: InvestigationReport, approval?: ApprovalRequest): void {
+export async function downloadReportPdf(report: InvestigationReport, approval?: ApprovalRequest): Promise<void> {
   const hasKannada = /[\u0C80-\u0CFF]/.test(
     `${report.whatHappened || ''} ${report.likelyCause} ${report.recommendedResolution} ${report.customerResponseDraft}`
   );
@@ -138,6 +137,7 @@ export function downloadReportPdf(report: InvestigationReport, approval?: Approv
     return;
   }
 
+  const { jsPDF } = await import('jspdf');
   const doc = new jsPDF({ unit: 'pt', format: 'a4' });
   const pageWidth = doc.internal.pageSize.getWidth();
   const margin = 42;
@@ -240,3 +240,137 @@ export function downloadReportPdf(report: InvestigationReport, approval?: Approv
 
   doc.save(`IncidentProof_${report.ticketId}_Report.pdf`);
 }
+
+export function downloadReportMarkdown(report: InvestigationReport, approval?: ApprovalRequest): void {
+  const qConf = formatQualitativeConfidence(report.confidence, report.missingEvidence?.length || 0);
+  const observed = report.observedFacts?.length ? report.observedFacts : report.verifiedFacts || [];
+  const inferences = report.inferences || [];
+  const unverified = report.unverifiedHypotheses?.length ? report.unverifiedHypotheses : report.agentHypotheses || [];
+  const missing = report.missingEvidence || [];
+  const risks = report.remainingRisks || [];
+
+  const lines: string[] = [
+    `# IncidentProof AI — Investigation Report (${report.ticketId})`,
+    '',
+    `- **Investigation ID:** ${report.investigationId}`,
+    `- **Incident / Ticket ID:** ${report.ticketId}`,
+    `- **Lifecycle Status:** ${report.lifecycleState}`,
+    `- **Affected Services:** ${(report.affectedServices || []).join(', ') || report.classification.productArea}`,
+    `- **Severity:** ${report.classification.severity.toUpperCase()}`,
+    `- **Qualitative Confidence:** ${qConf.band} (${report.confidenceBasis || qConf.detail})`,
+    `- **Language:** ${report.language === 'kn' ? 'Kannada (kn)' : 'English (en)'}`,
+    `- **Measured Agent Duration:** ${(report.executionDurationMs / 1000).toFixed(2)}s (vs ${report.manualBaselineMinutes}m illustrative baseline)`,
+    `- **Environment:** ${report.syntheticData ? 'Controlled Synthetic Incident Lab' : 'Knowledge/Ticket Repository'}`,
+    '',
+    '## 1. Executive Summary & Root Cause',
+    '',
+    `**What Happened:** ${report.whatHappened || report.originalSubject}`,
+    '',
+    `**Primary Root Cause:** ${report.likelyCause}`,
+    '',
+    `**Recommended Remediation:** ${report.recommendedResolution}`,
+    '',
+  ];
+
+  if (report.hypotheses && report.hypotheses.length > 0) {
+    lines.push('## 2. Competing Root-Cause Hypotheses', '');
+    report.hypotheses.forEach((h, idx) => {
+      lines.push(
+        `- **H${idx + 1} [${h.isPrimary ? 'PRIMARY' : 'ALTERNATIVE'} · ${h.likelihood.toUpperCase()}]:** ${h.title}`,
+        `  - Basis: ${h.confidenceBasis}`,
+        `  - Supporting Evidence: ${h.supportingEvidenceIds.join(', ') || 'None'}`,
+        ...(h.contradictingEvidenceIds.length > 0
+          ? [`  - Contradicting Evidence: ${h.contradictingEvidenceIds.join(', ')}`]
+          : []),
+        ...(h.whyLessLikely ? [`  - Why Less Likely: ${h.whyLessLikely}`] : [])
+      );
+    });
+    lines.push('');
+  }
+
+  lines.push('## 3. Evidence Discipline (Observed vs. Inference vs. Missing)', '');
+  lines.push('### Observed Facts');
+  lines.push(...(observed.length ? observed.map((f) => `- ${f}`) : ['- None']));
+  lines.push('', '### Inferences');
+  lines.push(...(inferences.length ? inferences.map((i) => `- ${i}`) : ['- None']));
+  lines.push('', '### Unverified Hypotheses');
+  lines.push(...(unverified.length ? unverified.map((u) => `- ${u}`) : ['- None']));
+  lines.push('', '### Missing Evidence & Remaining Risks');
+  lines.push(...(missing.length ? missing.map((m) => `- Missing: ${m}`) : []));
+  lines.push(...(risks.length ? risks.map((r) => `- Risk: ${r}`) : []));
+  if (missing.length === 0 && risks.length === 0) {
+    lines.push(`- ${report.uncertaintyNotes || 'None noted'}`);
+  }
+  lines.push('');
+
+  if (report.contradictions && report.contradictions.length > 0) {
+    lines.push('## 4. Detected Telemetry Contradictions', '');
+    for (const c of report.contradictions) {
+      lines.push(
+        `- **${c.id} (${c.topic}) [${c.resolutionStatus.toUpperCase()}]:** ${c.observationA} vs. ${c.observationB} — ${c.detail}`
+      );
+    }
+    lines.push('');
+  }
+
+  lines.push('## 5. Chronological Observation & Tool Execution Timeline', '');
+  if (report.toolExecutionHistory.length === 0) {
+    lines.push('- No external tool executions recorded.');
+  } else {
+    lines.push('| Step | Tool | Status | Duration | Rationale | Result |');
+    lines.push('| --- | --- | --- | --- | --- | --- |');
+    for (const tr of report.toolExecutionHistory) {
+      const cleanWhy = (tr.reason || '').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
+      const cleanRes = (tr.resultSummary || '').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
+      lines.push(
+        `| #${tr.stepNumber} | \`${tr.tool}.${tr.mode}\` | ${tr.status.toUpperCase()} | ${tr.durationMs}ms | ${cleanWhy} | ${cleanRes} |`
+      );
+    }
+  }
+  lines.push('');
+
+  lines.push('## 6. Remediation Plan, Approval Gate & Verification', '');
+  if (report.remediationPlan) {
+    const rp = report.remediationPlan;
+    lines.push(
+      `- **Action:** \`${rp.patch.actionType}\` on \`${rp.patch.targetService}\``,
+      `- **Proposed Change:** ${rp.proposedChange}`,
+      `- **Expected Benefit:** ${rp.expectedBenefit}`,
+      `- **Potential Risk:** ${rp.potentialRisk}`,
+      `- **Human Approval Required:** ${rp.requiresHumanApproval ? 'Yes (explicit reviewer gate)' : 'No'}`,
+      `- **Rollback Strategy:** ${rp.rollbackStrategy}`,
+      `- **Preconditions:** ${rp.preconditions.length ? rp.preconditions.join('; ') : 'None'}`,
+      `- **Verification Steps:** ${rp.verificationSteps.length ? rp.verificationSteps.join('; ') : 'Live HTTP probe'}`
+    );
+  } else {
+    lines.push('- No automated infrastructure patch queued.');
+  }
+  if (report.dryRunReport) {
+    lines.push(
+      `- **Sandbox Dry-Run (${report.dryRunReport.dryRunId}):** ${
+        report.dryRunReport.validationPassed ? 'PASSED' : 'FAILED'
+      } — ${report.dryRunReport.summary}`
+    );
+  }
+  lines.push(
+    `- **Approval Status:** ${
+      approval
+        ? `${approval.status.toUpperCase()} (${approval.id}${approval.reviewerName ? ` by ${approval.reviewerName}` : ''})`
+        : 'Not queued'
+    }`,
+    `- **Post-Remediation Verification:** ${report.postVerification ? report.postVerification.summary : 'Pending human approval'}`
+  );
+  lines.push('');
+
+  lines.push('## 7. Incident Summary / Response Draft', '', report.customerResponseDraft || '(none)', '');
+
+  const cleanMarkdown = redactExportText(lines.join('\n'));
+  const blob = new Blob([cleanMarkdown], { type: 'text/markdown;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `IncidentProof_${report.ticketId}_${report.investigationId}.md`;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+

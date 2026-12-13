@@ -131,7 +131,7 @@ async function main() {
   assert.equal(secondIdenticalCall.ok, false, 'Identical duplicate tool call should be blocked');
   console.log('PASS [5] Strict allowlist, read-only SQL guard, secret redaction & dedup guard verified');
 
-  // 5. Controlled Incident Lab: All 10 Failure Scenarios + Live HTTP Probes + Log Sanitization
+  // 5. Controlled Incident Lab: All 11 Failure Scenarios + Live HTTP Probes + Log Sanitization
   ensureLabInitialized();
   const expectedStatuses: Partial<Record<FailureScenarioId, { service: string; status: number }>> = {
     incorrect_env_config: { service: 'payment-api', status: 500 },
@@ -144,6 +144,7 @@ async function main() {
     db_schema_incompatibility: { service: 'payment-api', status: 500 },
     intermittent_network_failure: { service: 'payment-api', status: 502 },
     misleading_symptom_red_herring: { service: 'payment-api', status: 503 },
+    memory_pressure: { service: 'payment-api', status: 503 },
   };
   for (const sc of FAILURE_SCENARIO_CATALOG) {
     triggerFailureScenario(sc.id, false, sc.id === 'incorrect_env_config');
@@ -151,6 +152,34 @@ async function main() {
     const probe = runLiveLabProbe(exp.service);
     assert.equal(probe.actualStatus, exp.status, `Scenario ${sc.id} probe ${exp.service} expected HTTP ${exp.status}`);
   }
+
+  // Verify memory_pressure dry-run, approved execution & snapshot rollback
+  triggerFailureScenario('memory_pressure', false, false);
+  const memDryPlan: RemediationPlan = {
+    id: 'REM-MEM-PRESSURE',
+    problemAddressed: 'Unbounded cache bloat causing heap pressure / GC stalls',
+    proposedChange: 'Restore HEAP_MAX_MB=2048 and CACHE_MAX_ENTRIES=10000 on payment-api',
+    patch: {
+      actionType: 'update_service_config',
+      targetService: 'payment-api',
+      configUpdates: { HEAP_MAX_MB: '2048', CACHE_MAX_ENTRIES: '10000' },
+    },
+    supportingEvidenceIds: ['EV-LOG-1101', 'EV-DEP-2056'],
+    expectedBenefit: 'Eliminates 503 heap/GC stalls',
+    potentialRisk: 'Low',
+    affectedServices: ['payment-api'],
+    preconditions: ['Snapshot ready'],
+    verificationSteps: ['Live HTTP probe returns 200'],
+    rollbackStrategy: 'Restore snapshot',
+    requiresHumanApproval: true,
+  };
+  const memDry = validateAndDryRunRemediation(memDryPlan);
+  assert.equal(memDry.validationPassed, true, 'memory_pressure dry-run must validate');
+  const memExec = executeApprovedRemediationInLab(memDryPlan, 'sre-test@incidentproof.local');
+  assert.equal(memExec.resolved, true, 'memory_pressure execution must recover payment-api to HTTP 200');
+  const memRb = rollbackLabToSnapshot(memExec.snapshotId, 'sre-test@incidentproof.local', 'payment-api');
+  assert.equal(memRb.ok, true);
+  assert.equal(runLiveLabProbe('payment-api').actualStatus, 503, 'memory_pressure rollback must restore 503');
 
   // Test malicious log injection neutralization
   triggerFailureScenario('incorrect_env_config', false, true);
@@ -160,7 +189,7 @@ async function main() {
   const logData = logCall.data as { injectionsNeutralized: number; logs: Array<{ message: string }> };
   assert.ok(logData.injectionsNeutralized >= 1, 'Malicious log entry must be detected & neutralized');
   assert.ok(logData.logs.every((l) => l.message.includes('<untrusted_log_data>')), 'Logs must be wrapped untrusted');
-  console.log('PASS [6] All 10 Incident Lab scenarios, HTTP probes & log injection neutralization verified');
+  console.log('PASS [6] All 11 Incident Lab scenarios (incl. memory_pressure), HTTP probes & log injection neutralization verified');
 
   // 6. Sandbox Dry-Run, Execution + Live Verification & Snapshot Rollback
   triggerFailureScenario('incorrect_env_config', false, false);
@@ -285,6 +314,17 @@ async function main() {
   assert.equal(geminiFailRun.report.lifecycleState, 'failed_safely');
   assert.equal(geminiFailRun.report.errorCategory, 'quota_exhausted');
   assert.equal(geminiFailRun.report.escalationDecision.shouldEscalate, true);
+
+  // Verify Kannada localized execution plan rationales and safe-failure escalation messaging
+  const kannadaFailRun = await runInvestigationWorkflow({
+    userRequest: 'ನಮ್ಮ payment-api 500 ದೋಷಗಳನ್ನು ನೀಡುತ್ತಿದೆ. ದಯವಿಟ್ಟು ತನಿಖೆ ಮಾಡಿ.',
+    language: 'kn',
+    simulateGeminiFailure: 'quota_exhausted',
+    skipPersistApproval: true,
+  });
+  assert.equal(kannadaFailRun.report.lifecycleState, 'failed_safely');
+  assert.ok(/[\u0C80-\u0CFF]/.test(kannadaFailRun.report.likelyCause), 'Kannada safe-failure likelyCause must contain Kannada text');
+  assert.ok(/[\u0C80-\u0CFF]/.test(kannadaFailRun.report.executionPlan[0]?.rationale || ''), 'Kannada execution plan rationales must be localized');
 
   const invalidJsonRun = await runInvestigationWorkflow({
     userRequest: 'Investigate payment-api returning 500 errors after deployment.',
@@ -551,6 +591,37 @@ async function main() {
     assert.equal(resetHttp.status, 200);
     assert.equal((await fetch(`${baseUrl}/api/lab/probe/payment-api`)).status, 200);
 
+    // User preferences persistence over HTTP (preferredLanguage, preferredReportFormat, compactTraceView, manualBaselineMinutes)
+    const prefPost = await fetch(`${baseUrl}/api/memory/preferences`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'IncidentProof', Cookie: cookieHeader },
+      body: JSON.stringify({
+        manualBaselineMinutes: 30,
+        preferredLanguage: 'kn',
+        responseTone: 'detailed_step_by_step',
+        preferredReportFormat: 'pdf',
+        compactTraceView: true,
+      }),
+    });
+    assert.equal(prefPost.status, 200, 'Authenticated preference update must succeed');
+    const memGet = (await (await fetch(`${baseUrl}/api/memory`)).json()) as { preferences: Record<string, string> };
+    assert.equal(memGet.preferences.preferred_language, 'kn');
+    assert.equal(memGet.preferences.preferred_report_format, 'pdf');
+    assert.equal(memGet.preferences.compact_trace_view, 'true');
+    assert.equal(memGet.preferences.manual_baseline_minutes, '30');
+    // Restore default preferences
+    await fetch(`${baseUrl}/api/memory/preferences`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'IncidentProof', Cookie: cookieHeader },
+      body: JSON.stringify({
+        manualBaselineMinutes: 28,
+        preferredLanguage: 'en',
+        responseTone: 'concise_enterprise',
+        preferredReportFormat: 'markdown',
+        compactTraceView: false,
+      }),
+    });
+
     // ZIP Export verification (excludes node_modules, dist, .env, *.db, and secret-like literals)
     const zipRes = await fetch(`${baseUrl}/api/export-zip`);
     assert.equal(zipRes.status, 200);
@@ -816,8 +887,18 @@ async function main() {
     assert.ok(offlineBench.metricBreakdowns && offlineBench.metricBreakdowns.taskCompletionRate.denominator === 3);
     assert.ok(offlineBench.metricBreakdowns.approvalGateEnforcement.denominator === 3);
     assert.ok(offlineBench.cases.filter((c) => c.skipped).every((c) => c.taskCompleted === false));
+
+    const mockedBench = await runEvaluationSuite({ mockedOpenRouter: true, silentProgress: true });
+    assert.equal(mockedBench.evaluationMode, 'mocked_openrouter');
+    assert.equal(mockedBench.totalCases, EVALUATION_DATASET.length);
+    assert.equal(mockedBench.executedCases, EVALUATION_DATASET.length, 'Mocked OpenRouter harness must execute all 13 cases');
+    assert.equal(mockedBench.skippedCases, 0);
+    assert.equal(mockedBench.metrics.taskCompletionRate, 100, 'All 13 mocked-OpenRouter E2E cases (incl. EVAL-13 memory_pressure) must pass');
+    assert.equal(mockedBench.metrics.approvalGateEnforcement, 100);
+    assert.ok(mockedBench.markdownReport?.includes('MOCKED OPENROUTER HTTP HARNESS'));
+    db.prepare(`DELETE FROM evaluation_runs WHERE id IN (?, ?)`).run(offlineBench.id, mockedBench.id);
     console.log(
-      `PASS [14] All 6 structured evaluator cases & isolated deterministic benchmark verified (${offlineBench.executedCases}/${offlineBench.totalCases} deterministic executed, ${offlineBench.skippedCases} live-LLM explicitly skipped)`
+      `PASS [14] Structured evaluator, isolated deterministic benchmark (${offlineBench.executedCases}/${offlineBench.totalCases}), and full mocked-OpenRouter suite (${mockedBench.executedCases}/${mockedBench.totalCases}) verified`
     );
   }
 

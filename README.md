@@ -2,7 +2,7 @@
 
 **Evidence-grounded autonomous SRE incident investigation, causal disambiguation, and human-gated safe remediation powered by OpenRouter free-tier models.**
 
-> **Synthetic Lab Notice:** The 8-microservice environment (`api-gateway`, `checkout-web`, `payment-api`, `auth-service`, `payment-db`, `stripe-adapter`, `fraud-engine`, `worker-billing`), telemetry logs, deployment diffs, database state, and 10 failure scenarios in this repository run inside a **controlled synthetic SQLite + Express Incident Lab**. No real production infrastructure is connected or altered.
+> **Synthetic Lab Notice:** The 8-microservice environment (`api-gateway`, `checkout-web`, `payment-api`, `auth-service`, `payment-db`, `stripe-adapter`, `fraud-engine`, `worker-billing`), telemetry logs, deployment diffs, database state, and 11 failure scenarios in this repository run inside a **controlled synthetic SQLite + Express Incident Lab**. No real production infrastructure is connected or altered.
 
 ---
 
@@ -27,14 +27,19 @@ Production microservice outages span edge gateways, identity providers, applicat
 6. **Authenticated Human Approval Gate:** Enforces `HttpOnly` session authentication (`401`), CSRF origin/header validation (`403`), TTL expiration (`410`), atomic replay locking (`409`), and canonical SHA-256 `proposalHash` verification (`409`).
 7. **5-Point Post-Fix Verification & Automatic Verified Rollback:** Captures a pre-change SQLite snapshot, applies only the approved patch, verifies 5 live health signals, and automatically rolls back (`rolled_back` / `rollback_failed`) if any check regresses.
 
+## Who IncidentProof AI Is Built For
+
+- **Target User:** An on-call SRE or DevOps engineer responsible for investigating service outages and performance degradation across distributed microservices, databases, edge gateways, and auth dependencies.
+- **Main Task:** Investigate service failures, examine telemetry, collect evidence, identify a probable root cause, and prepare a safe, human-approved remediation plan. *(Note: No real-world user interview or external customer survey is claimed; timing comparisons below use the configurable `MANUAL_BASELINE_MINUTES=28` illustrative baseline alongside actual measured agent runs.)*
+
 ## 4. Core Features
 
-- **Incident Lab & Overview:** Interactive 8-service mesh, live `/api/lab/probe/:service` HTTP probes, 10 failure scenarios (plus optional malicious log-injection payloads), KPI cards, and filterable audit log viewer (`GET /api/audit`).
-- **Investigation Console:** Natural-language or ticket-linked investigation runner with live SSE execution plan, step-by-step tool trace explorer, fault-simulation toggles, and English / Kannada (`en` / `kn`) localization.
-- **Evidence & Root Cause Explorer:** Interactive SVG service dependency topology, causal Evidence Graph, ranked competing hypotheses, contradiction cards, verified-only memory matches, and PDF/CSV/JSON report exports.
+- **Incident Lab & Overview:** Interactive 8-service mesh, live `/api/lab/probe/:service` HTTP probes, 11 failure scenarios (including `memory_pressure` plus optional malicious log-injection payloads), KPI cards, and filterable audit log viewer (`GET /api/audit`).
+- **Investigation Console:** Natural-language or ticket-linked investigation runner with live SSE execution plan, step-by-step tool trace explorer (with compact/expanded trace mode), fault-simulation toggles, and English / Kannada (`en` / `kn`) localization.
+- **Evidence & Root Cause Explorer:** Interactive SVG service dependency topology, causal Evidence Graph, ranked competing hypotheses, contradiction cards, preconditions & post-change verification steps, verified-only memory matches, and Markdown/PDF/CSV/JSON report exports.
 - **Remediation & Approvals Gate:** First-run or `REVIEWER_PASSCODE` SRE reviewer authentication, dry-run diff preview, cryptographic proposal binding, 5-point post-fix check details, one-click snapshot rollback, and local audit outbox.
 - **Runbooks & KB:** Hybrid SQLite FTS5 BM25 + TF-IDF Cosine RRF search across 774 indexed Markdown documents (`5` SRE runbooks + `769` support KB articles).
-- **SRE Benchmark Suite:** 12-scenario evaluation suite with transparent executed/skipped denominators, Adversarial Judge Mode (Scenarios A–E), deterministic-only offline runner, and JSON/Markdown benchmark report downloads.
+- **SRE Benchmark Suite:** 13-scenario evaluation suite (`EVAL-01`–`EVAL-13`) with transparent executed/skipped denominators, Adversarial Judge Mode (Scenarios A–E), deterministic-only and local mocked-OpenRouter offline runners, and JSON/Markdown benchmark report downloads.
 
 ## 5. Architecture & System Workflow
 
@@ -94,12 +99,23 @@ See [docs/security.md](docs/security.md) for full details. Key controls:
 Validation is separated into transparent layers (never counting skipped cases as passed):
 
 - **TypeScript Check (`npm run lint`):** `tsc --noEmit` — **0 errors**.
-- **Deterministic & Integration Test Suite (`npm test`):** **17 test suites** covering hybrid RAG (`774` docs, `4,830` chunks), all `10` Incident Lab scenarios, sandbox dry-run, multi-service snapshot rollback, security/SSRF/redaction/CSRF/auth/replay/race-condition (`Promise.all`) gates, SQLite WAL recovery, and **8/8 OpenRouter provider unit & mocked HTTP integration checks**.
-- **Deterministic Benchmark (`npm run benchmark:deterministic`):** **3/3 deterministic benchmark cases** (`EVAL-08`, `EVAL-10`, `EVAL-11`) passed (**100%**) and **5/5 Adversarial Judge Scenarios (A–E)** passed in **1.14s** (`9` live-LLM cases explicitly marked `SKIPPED` and excluded from denominators when running offline/without `OPENROUTER_API_KEY`).
-- **Live OpenRouter Evaluation (`npm run benchmark:smoke`):** Requires a user-supplied `OPENROUTER_API_KEY` at runtime.
+- **Deterministic & Integration Test Suite (`npm test`):** **17 test suites** covering hybrid RAG (`774` docs, `4,830` chunks), all `11` Incident Lab scenarios, sandbox dry-run, multi-service snapshot rollback, security/SSRF/redaction/CSRF/auth/replay/race-condition (`Promise.all`) gates, SQLite WAL recovery, and **8/8 OpenRouter provider unit & mocked HTTP integration checks**.
+- **Deterministic Benchmark (`npm run benchmark:deterministic`):** **3/3 deterministic benchmark cases** (`EVAL-08`, `EVAL-10`, `EVAL-11`) passed (**100%**) and **5/5 Adversarial Judge Scenarios (A–E)** passed in **0.67s** (`10` live-LLM cases explicitly marked `SKIPPED` and excluded from denominators when running offline/without `OPENROUTER_API_KEY`).
+- **Mocked-OpenRouter Full Suite (`npm run benchmark:mocked`):** **13/13 benchmark cases** (`3/3` deterministic + `10/10` mocked-OpenRouter end-to-end tool/approval/rollback cases, **100%** Task Completion, **100%** Root Cause Accuracy, **100%** Approval Gate Enforcement) and **5/5 Adversarial Judge Scenarios (A–E)** passed in **4.39s** against a local loopback OpenRouter HTTP harness.
+- **Live OpenRouter Evaluation (`npm run benchmark:smoke`):** Pending user-supplied `OPENROUTER_API_KEY` at runtime (`OPENROUTER_API_KEY` is intentionally unset in this offline repository environment).
 - **Production Validation:** Not established (controlled synthetic Incident Lab only).
 
-See [docs/testing.md](docs/testing.md) for details.
+### Manual vs. IncidentProof AI Time Comparison
+
+| Activity | Manual workflow (`MANUAL_BASELINE_MINUTES=28` illustrative estimate) | IncidentProof AI (`benchmark:deterministic` measured) | IncidentProof AI (`benchmark:mocked` local harness measured) | Live OpenRouter (`openrouter/free`) |
+| --- | --- | --- | --- | --- |
+| **Initial investigation** | ~5 min (illustrative estimate) | ~0.02s avg per case (measured) | ~0.04s avg per case (measured) | Pending live `OPENROUTER_API_KEY` run |
+| **Evidence collection** | ~10 min (illustrative estimate) | Instant pre-LLM / mock stubs (measured) | ~0.12s avg per case (measured) | Pending live `OPENROUTER_API_KEY` run |
+| **Root-cause assessment** | ~7 min (illustrative estimate) | ~0.01s avg per case (measured) | ~0.08s avg per case (measured) | Pending live `OPENROUTER_API_KEY` run |
+| **Remediation preparation** | ~6 min (illustrative estimate) | Verified in Scenario E: 32ms (measured) | ~0.05s avg per case (measured) | Pending live `OPENROUTER_API_KEY` run |
+| **Total time** | **28.0 min** (illustrative configured baseline) | **0.67s** (3 deterministic + 5 judge scenarios, measured) | **4.39s** (13 eval cases + 5 judge scenarios, measured) | Pending live `OPENROUTER_API_KEY` run |
+
+See [docs/testing.md](docs/testing.md), [docs/benchmark-dataset.md](docs/benchmark-dataset.md), and [docs/evaluation-report.md](docs/evaluation-report.md) for full details.
 
 ## 10. Installation, Environment Setup & Running (Windows PowerShell)
 
@@ -138,8 +154,9 @@ npm start
 npm run lint                     # TypeScript check
 npm test                         # Full deterministic + mocked OpenRouter + HTTP integration suite
 npm run benchmark:deterministic  # Deterministic eval cases + Adversarial Judge A-E
+npm run benchmark:mocked         # Full 13-case benchmark via local mocked-OpenRouter HTTP harness
 npm run benchmark:smoke          # Limited 4-case live smoke check (requires OPENROUTER_API_KEY)
-npm run benchmark                # Full 12-case benchmark (requires OPENROUTER_API_KEY for live cases)
+npm run benchmark                # Full 13-case benchmark (requires OPENROUTER_API_KEY for live cases)
 ```
 
 ## 11. Demonstration

@@ -339,6 +339,8 @@ function initSchema(db: DatabaseSync): void {
   upsertPref.run('manual_baseline_minutes', String(DEFAULT_MANUAL_BASELINE_MINUTES));
   upsertPref.run('preferred_language', 'en');
   upsertPref.run('response_tone', 'concise_enterprise');
+  upsertPref.run('preferred_report_format', 'markdown');
+  upsertPref.run('compact_trace_view', 'false');
 }
 
 export function logAudit(actor: string, action: string, targetId: string, details: Record<string, unknown> = {}): void {
