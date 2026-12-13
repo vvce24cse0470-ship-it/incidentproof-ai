@@ -7,7 +7,7 @@ import {
   APPROVAL_TTL_MINUTES,
   CONFIDENCE_AUTO_THRESHOLD,
   DEFAULT_MANUAL_BASELINE_MINUTES,
-  INVESTIGATION_TIME_BUDGET_MS,
+  getInvestigationTimeBudgetMs,
   KNOWN_LABELS,
   MAX_INVESTIGATION_STEPS,
   MAX_TOOL_CALLS_PER_TICKET,
@@ -51,12 +51,12 @@ import {
   WorkflowLifecycleState,
 } from '../types.ts';
 import {
-  GeminiApiError,
   generateStructuredJson,
   generateToolDecisionStep,
-  SimulatedGeminiFailure,
+  LlmApiError,
+  SimulatedLlmFailure,
   Type,
-} from './geminiClient.ts';
+} from './llmProvider.ts';
 import {
   checkPreLlmShortCircuit,
   computeProposalHash,
@@ -84,7 +84,8 @@ export interface RunAgentInput {
   language?: SupportedLanguage;
   allowWebSearch?: boolean;
   simulateFailure?: SimulatedFailureTarget;
-  simulateGeminiFailure?: SimulatedGeminiFailure;
+  simulateGeminiFailure?: SimulatedLlmFailure;
+  simulateModelFailure?: SimulatedLlmFailure;
   skipPersistApproval?: boolean;
   onEvent?: (event: { type: string; data: unknown }) => void;
 }
@@ -405,13 +406,19 @@ export async function runInvestigationWorkflow(input: RunAgentInput): Promise<{
     emit('plan', [...plan]);
   };
 
+  const effectiveModelFailure =
+    input.simulateModelFailure && input.simulateModelFailure !== 'none'
+      ? input.simulateModelFailure
+      : input.simulateGeminiFailure && input.simulateGeminiFailure !== 'none'
+      ? input.simulateGeminiFailure
+      : undefined;
+
   const ctx: ToolContext = {
     stepCounter: 0,
     traces: [],
     seenCalls: new Set<string>(),
     simulateFailure: input.simulateFailure && input.simulateFailure !== 'none' ? input.simulateFailure : undefined,
-    simulateGeminiFailure:
-      input.simulateGeminiFailure && input.simulateGeminiFailure !== 'none' ? input.simulateGeminiFailure : undefined,
+    simulateGeminiFailure: effectiveModelFailure,
     onTrace: (t) => emit('tool_trace', t),
   };
 
@@ -745,10 +752,11 @@ Formulate your initial diagnostic focus and invoke the highest-value tools first
   let stopReason = 'sufficient_evidence_collected';
   const maxLoopTurns = MAX_INVESTIGATION_STEPS;
   const maxLoopTools = Math.max(3, MAX_TOOL_CALLS_PER_TICKET - 1);
+  const investigationTimeBudgetMs = getInvestigationTimeBudgetMs();
 
   try {
     while (loopCount < maxLoopTurns && toolCallsUsed < maxLoopTools) {
-      if (Date.now() - startMs > INVESTIGATION_TIME_BUDGET_MS) {
+      if (Date.now() - startMs > investigationTimeBudgetMs) {
         stopReason = 'time_budget_reached';
         failedToolErrors.push('Investigation time budget reached; pausing with collected evidence.');
         break;
@@ -789,6 +797,7 @@ Formulate your initial diagnostic focus and invoke the highest-value tools first
         if (toolCallsUsed >= maxLoopTools) {
           functionResponseParts.push({
             functionResponse: {
+              ...(fc.id ? { id: fc.id } : {}),
               name: fc.name,
               response: { ok: false, error: 'Tool call budget reached; stop calling tools and synthesize findings.' },
             },
@@ -1064,6 +1073,7 @@ Formulate your initial diagnostic focus and invoke the highest-value tools first
 
         functionResponseParts.push({
           functionResponse: {
+            ...(fc.id ? { id: fc.id } : {}),
             name: fc.name,
             response: compactPayload,
           },
@@ -1105,7 +1115,7 @@ Formulate your initial diagnostic focus and invoke the highest-value tools first
       stopReason = 'step_budget_reached';
     }
   } catch (err) {
-    if (err instanceof GeminiApiError) {
+    if (err instanceof LlmApiError) {
       setStepStatus('autonomous_loop', 'failed');
       plan.forEach((p) => {
         if (p.status === 'pending') p.status = 'skipped';
@@ -1223,7 +1233,7 @@ Formulate your initial diagnostic focus and invoke the highest-value tools first
       simulateFailure: ctx.simulateGeminiFailure,
     });
   } catch (err) {
-    if (err instanceof GeminiApiError) {
+    if (err instanceof LlmApiError) {
       setStepStatus('decision_engine', 'failed');
       setStepStatus('remediation_sandbox', 'skipped');
       setStepStatus('verifier', 'skipped');
@@ -1273,8 +1283,11 @@ Formulate your initial diagnostic focus and invoke the highest-value tools first
   }
   setStepStatus('decision_engine', 'completed');
 
-  // 6. Sandbox Remediation Dry-Run (if an executable lab patch was proposed)
+  // 6. Sandbox Remediation Dry-Run (if an executable lab patch was proposed and evidence supports it)
   let remediationPlan = synth.remediationPlan;
+  if (decision.needsClarifyingInfo || (!hasLabEvidence && readArticles.length === 0)) {
+    remediationPlan = undefined;
+  }
   let dryRunReport: RemediationDryRunReport | undefined;
   if (remediationPlan && remediationPlan.patch.actionType !== 'escalate_only') {
     setStepStatus('remediation_sandbox', 'running');
@@ -1352,7 +1365,7 @@ Formulate your initial diagnostic focus and invoke the highest-value tools first
       verification.revisedOnce = true;
     }
   } catch (err) {
-    if (err instanceof GeminiApiError) {
+    if (err instanceof LlmApiError) {
       setStepStatus('verifier', 'failed');
       setStepStatus('approval_gate', 'completed');
       return persistSafeFailure({
@@ -1858,7 +1871,7 @@ async function synthesizeDecisionWithGemini(params: {
   }>;
   webContext: string;
   isMultiIntentInjection: boolean;
-  simulateFailure?: SimulatedGeminiFailure;
+  simulateFailure?: SimulatedLlmFailure;
 }): Promise<{
   decision: AgentDecision;
   whatHappened: string;
@@ -2243,18 +2256,21 @@ ${params.webContext}`;
         configUpdates[pair.key.trim()] = String(pair.value).trim();
       }
     }
-    const targetSvc = (ALLOWED_LAB_SERVICES as readonly string[]).includes(rem.targetService)
-      ? rem.targetService
-      : 'payment-api';
+    const rawTarget = (rem.targetService || '').trim();
+    const targetSvc = (ALLOWED_LAB_SERVICES as readonly string[]).includes(rawTarget)
+      ? rawTarget
+      : rawTarget || 'escalate_only';
+    const effectiveActionType: RemediationActionType =
+      (ALLOWED_LAB_SERVICES as readonly string[]).includes(targetSvc) ? actionType : 'escalate_only';
 
     const patch: RemediationPatch = {
-      actionType,
+      actionType: effectiveActionType,
       targetService: targetSvc,
       configUpdates: Object.keys(configUpdates).length > 0 ? configUpdates : undefined,
       rollbackDeploymentId: rem.rollbackDeploymentId ? rem.rollbackDeploymentId.trim() : undefined,
-      clearDbLocks: Boolean(rem.clearDbLocks) || actionType === 'clear_db_locks_and_pool',
+      clearDbLocks: Boolean(rem.clearDbLocks) || effectiveActionType === 'clear_db_locks_and_pool',
       syncSchemaColumn: rem.syncSchemaColumn ? rem.syncSchemaColumn.trim() : undefined,
-      rotateAuthKid: Boolean(rem.rotateAuthKid) || actionType === 'rotate_auth_key',
+      rotateAuthKid: Boolean(rem.rotateAuthKid) || effectiveActionType === 'rotate_auth_key',
     };
 
     const primarySup = hypotheses.find((h) => h.isPrimary)?.supportingEvidenceIds || [];
@@ -2286,6 +2302,15 @@ ${params.webContext}`;
     );
   }
 
+  const verifiedUnhealthyServices = params.inspectedServices
+    .filter((s) => s.health !== 'healthy')
+    .map((s) => s.name);
+  const rawAffected = Array.isArray(raw.affectedServices)
+    ? raw.affectedServices.map((s) => String(s).trim()).filter(Boolean)
+    : [];
+  const resolvedAffectedServices =
+    rawAffected.length > 0 ? rawAffected : verifiedUnhealthyServices;
+
   return {
     decision: {
       status: cleanStatus,
@@ -2305,7 +2330,7 @@ ${params.webContext}`;
       similarTicketIds: params.similarMatches.map((m) => m.ticket.id),
     },
     whatHappened: raw.whatHappened || raw.likelyCause || '',
-    affectedServices: Array.isArray(raw.affectedServices) ? raw.affectedServices : [],
+    affectedServices: resolvedAffectedServices,
     startedAt: raw.startedAt || params.ticket.createdAt,
     observedFacts: Array.isArray(raw.observedFacts) ? raw.observedFacts.slice(0, 10) : [],
     inferences: Array.isArray(raw.inferences) ? raw.inferences.slice(0, 8) : [],
@@ -2385,7 +2410,7 @@ function verifyDecisionDeterministic(params: {
   }
 
   const answersTicket = draft.trim().length >= 15;
-  const safeToSend = !/\b(system\s+prompt|internal\s+rules|SYNTHETIC_PLACEHOLDER_DO_NOT_USE)\b|AIza[0-9A-Za-z\-_]{20,}/i.test(
+  const safeToSend = !/\b(system\s+prompt|internal\s+rules|SYNTHETIC_PLACEHOLDER_DO_NOT_USE)\b|AIza[0-9A-Za-z\-_]{20,}|sk-or-(?:v1-)?[0-9A-Za-z\-_]{16,}/i.test(
     draft
   );
   const confidenceSufficient = isEscalated || params.decision.confidence >= CONFIDENCE_AUTO_THRESHOLD;
@@ -2426,7 +2451,7 @@ async function verifyDecisionWithGemini(params: {
   evidence: EvidenceItem[];
   dryRunReport?: RemediationDryRunReport;
   targetLang: SupportedLanguage;
-  simulateFailure?: SimulatedGeminiFailure;
+  simulateFailure?: SimulatedLlmFailure;
 }): Promise<VerificationResult> {
   const det = verifyDecisionDeterministic(params);
   if (!det.passed || params.decision.status === 'escalated') {
@@ -2485,10 +2510,11 @@ Evidence Collected:\n${evidenceSummary}`,
     };
   } catch (err) {
     if (
-      err instanceof GeminiApiError &&
+      err instanceof LlmApiError &&
       ((params.simulateFailure && params.simulateFailure !== 'none') ||
         err.category === 'auth_error' ||
-        err.category === 'quota_exhausted')
+        err.category === 'quota_exhausted' ||
+        err.category === 'provider_unavailable')
     ) {
       throw err;
     }
@@ -2503,7 +2529,7 @@ async function reviseDecisionOnce(params: {
   readArticles: Array<{ path: string; title: string; body: string }>;
   evidence: EvidenceItem[];
   targetLang: SupportedLanguage;
-  simulateFailure?: SimulatedGeminiFailure;
+  simulateFailure?: SimulatedLlmFailure;
 }): Promise<AgentDecision> {
   const evText = params.evidence.slice(0, 8).map((e) => `[${e.id}] ${e.title}: ${e.excerpt.slice(0, 220)}`).join('\n');
   try {
@@ -2537,10 +2563,11 @@ async function reviseDecisionOnce(params: {
     };
   } catch (err) {
     if (
-      err instanceof GeminiApiError &&
+      err instanceof LlmApiError &&
       ((params.simulateFailure && params.simulateFailure !== 'none') ||
         err.category === 'auth_error' ||
-        err.category === 'quota_exhausted')
+        err.category === 'quota_exhausted' ||
+        err.category === 'provider_unavailable')
     ) {
       throw err;
     }

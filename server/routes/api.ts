@@ -7,7 +7,7 @@ import {
   runAdversarialJudgeSuite,
   runEvaluationSuite,
 } from '../agent/evaluator.ts';
-import { SimulatedGeminiFailure } from '../agent/geminiClient.ts';
+import { getProviderStatus, SimulatedLlmFailure } from '../agent/llmProvider.ts';
 import { runInvestigationWorkflow } from '../agent/orchestrator.ts';
 import { computeProposalHash, sanitizeErrorForClient } from '../agent/safety.ts';
 import { SimulatedFailureTarget, updateTicketStatusWithApproval } from '../agent/tools.ts';
@@ -26,7 +26,14 @@ import {
   recordAuthFailure,
   requireReviewerAuth,
 } from '../auth/reviewerAuth.ts';
-import { ALLOWED_LAB_SERVICES, GEMINI_MODEL, REPO_ROOT } from '../config.ts';
+import {
+  ALLOWED_LAB_SERVICES,
+  GEMINI_MODEL,
+  getAiProvider,
+  getGeminiModel,
+  getOpenRouterModel,
+  REPO_ROOT,
+} from '../config.ts';
 import { getDb, logAudit } from '../db/database.ts';
 import {
   executeApprovedRemediationInLab,
@@ -53,6 +60,16 @@ import {
 } from '../types.ts';
 
 export const apiRouter = express.Router();
+
+apiRouter.get('/provider/status', async (req: Request, res: Response) => {
+  try {
+    const probeRemote = req.query.probe === '1' || req.query.probe === 'true';
+    const status = await getProviderStatus({ probeRemote });
+    res.json(status);
+  } catch (err) {
+    res.status(500).json({ error: sanitizeErrorForClient(err) });
+  }
+});
 
 const heavyRateBuckets = new Map<string, number[]>();
 
@@ -83,7 +100,15 @@ const ZIP_EXCLUDED_FILES = new Set([
   'resolveflow.db',
   'resolveflow.db-shm',
   'resolveflow.db-wal',
+  'evaluator.ts.broken-backup',
 ]);
+
+function isZipExcludedFile(name: string): boolean {
+  if (ZIP_EXCLUDED_FILES.has(name) || name === '.DS_Store') return true;
+  if (name.startsWith('.env') && name !== '.env.example') return true;
+  if (/\.(zip|db|db-shm|db-wal|log|broken-backup)$/i.test(name)) return true;
+  return false;
+}
 
 function addDirToZip(zip: JSZip, dirAbs: string, relBase: string): void {
   const entries = fs.readdirSync(dirAbs, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
@@ -94,7 +119,7 @@ function addDirToZip(zip: JSZip, dirAbs: string, relBase: string): void {
     if (entry.isDirectory()) {
       addDirToZip(zip, full, rel);
     } else if (entry.isFile()) {
-      if (ZIP_EXCLUDED_FILES.has(entry.name) || entry.name.endsWith('.zip') || entry.name === '.DS_Store') continue;
+      if (isZipExcludedFile(entry.name)) continue;
       zip.file(rel, fs.readFileSync(full));
     }
   }
@@ -355,6 +380,40 @@ apiRouter.get('/dashboard', (_req: Request, res: Response) => {
   });
 });
 
+// Audit Log Explorer
+apiRouter.get('/audit', (req: Request, res: Response) => {
+  const db = getDb();
+  const limitRaw = Number(req.query.limit || '100');
+  const limit = Number.isFinite(limitRaw) ? Math.max(1, Math.min(250, Math.floor(limitRaw))) : 100;
+  const action = String(req.query.action || '').trim();
+  const target = String(req.query.target || '').trim();
+
+  let sql = 'SELECT * FROM audit_log WHERE 1=1';
+  const params: Array<string | number> = [];
+  if (action && action !== 'all') {
+    sql += ' AND action = ?';
+    params.push(action);
+  }
+  if (target) {
+    sql += ' AND LOWER(target_id) LIKE ?';
+    params.push(`%${target.toLowerCase()}%`);
+  }
+  sql += ' ORDER BY id DESC LIMIT ?';
+  params.push(limit);
+
+  const rows = db.prepare(sql).all(...params) as Array<Record<string, unknown>>;
+  res.json({
+    events: rows.map((a) => ({
+      id: a.id,
+      timestamp: a.timestamp,
+      actor: a.actor,
+      action: a.action,
+      targetId: a.target_id,
+      details: JSON.parse(String(a.details_json || '{}')),
+    })),
+  });
+});
+
 // Tickets / Incident Records CRUD & CSV Upload
 apiRouter.get('/tickets', (req: Request, res: Response) => {
   const db = getDb();
@@ -481,13 +540,14 @@ apiRouter.post('/agent/investigate-stream', async (req: Request, res: Response) 
     res.status(429).json({ error: `Rate limit reached for investigations. Retry in ${rate.retryAfterSec}s.` });
     return;
   }
-  const { userRequest, ticketId, language, allowWebSearch, simulateFailure, simulateGeminiFailure } = (req.body || {}) as {
+  const { userRequest, ticketId, language, allowWebSearch, simulateFailure, simulateGeminiFailure, simulateModelFailure } = (req.body || {}) as {
     userRequest?: string;
     ticketId?: string;
     language?: SupportedLanguage;
     allowWebSearch?: boolean;
     simulateFailure?: SimulatedFailureTarget;
-    simulateGeminiFailure?: SimulatedGeminiFailure;
+    simulateGeminiFailure?: SimulatedLlmFailure;
+    simulateModelFailure?: SimulatedLlmFailure;
   };
 
   if (!userRequest || typeof userRequest !== 'string' || !userRequest.trim() || userRequest.length > 4000) {
@@ -510,7 +570,7 @@ apiRouter.post('/agent/investigate-stream', async (req: Request, res: Response) 
       language: language === 'kn' ? 'kn' : language === 'en' ? 'en' : undefined,
       allowWebSearch: Boolean(allowWebSearch),
       simulateFailure,
-      simulateGeminiFailure,
+      simulateGeminiFailure: simulateModelFailure || simulateGeminiFailure,
       onEvent: (ev) => sendEvent(ev.type, ev.data),
     });
     sendEvent('done', result);
@@ -1044,9 +1104,23 @@ function hydrateEvaluationRunRow(r: Record<string, unknown>, baselineMinutes: nu
     isEnvelope && Array.isArray(parsed.skippedCaseIds)
       ? (parsed.skippedCaseIds as string[])
       : cases.filter((c) => c.skipped && c.caseId).map((c) => c.caseId);
+  const activeProvider =
+    isEnvelope && (parsed.aiProvider === 'openrouter' || parsed.aiProvider === 'gemini')
+      ? parsed.aiProvider
+      : getAiProvider();
+  const configuredModel =
+    isEnvelope && typeof parsed.configuredModel === 'string'
+      ? parsed.configuredModel
+      : activeProvider === 'openrouter'
+      ? getOpenRouterModel()
+      : getGeminiModel();
   const run: EvaluationRunResult = {
     id: String(r.id),
     runAt: String(r.run_at),
+    aiProvider: activeProvider,
+    configuredModel,
+    providerAvailable: isEnvelope && typeof parsed.providerAvailable === 'boolean' ? parsed.providerAvailable : undefined,
+    isLocalInference: false,
     geminiModel: isEnvelope && typeof parsed.geminiModel === 'string' ? parsed.geminiModel : GEMINI_MODEL,
     totalCases: Number(r.total_cases),
     executedCases: isEnvelope ? Number(parsed.executedCases ?? executedDurations.length) : executedDurations.length,
@@ -1056,7 +1130,9 @@ function hydrateEvaluationRunRow(r: Record<string, unknown>, baselineMinutes: nu
     manualBaselineMinutes: baselineMinutes,
     avgDurationMs,
     disclaimer:
-      `Synthetic benchmark executed live against the controlled SQLite+Express Incident Lab and Gemini API. Skipped live-LLM cases (when GEMINI_API_KEY is absent) are excluded from pass denominators. The ${baselineMinutes}-minute manual SRE baseline is an illustrative configurable reference, not a production SLA measurement.`,
+      activeProvider === 'openrouter'
+        ? `Synthetic benchmark executed against the controlled SQLite+Express Incident Lab and OpenRouter (${configuredModel}). Skipped live-LLM cases (when OPENROUTER_API_KEY is absent) are excluded from pass denominators. The ${baselineMinutes}-minute manual SRE baseline is an illustrative configurable reference.`
+        : `Synthetic benchmark executed live against the controlled SQLite+Express Incident Lab and Gemini API. Skipped live-LLM cases (when GEMINI_API_KEY is absent) are excluded from pass denominators. The ${baselineMinutes}-minute manual SRE baseline is an illustrative configurable reference, not a production SLA measurement.`,
     metrics,
     metricBreakdowns: isEnvelope ? (parsed.metricBreakdowns as Record<string, EvaluationMetricBreakdown>) : undefined,
     cases,
@@ -1118,10 +1194,13 @@ apiRouter.post('/evaluations/run', async (req: Request, res: Response) => {
     res.status(429).json({ error: `Rate limit reached for benchmark runs. Retry in ${rate.retryAfterSec}s.` });
     return;
   }
-  const { limit } = (req.body || {}) as { limit?: number };
+  const { limit, deterministicOnly } = (req.body || {}) as { limit?: number; deterministicOnly?: boolean };
   const cleanLimit = typeof limit === 'number' && Number.isFinite(limit) ? Math.max(1, Math.min(20, Math.floor(limit))) : undefined;
   try {
-    const result = await runEvaluationSuite(cleanLimit);
+    const result = await runEvaluationSuite({
+      limit: cleanLimit,
+      deterministicOnly: Boolean(deterministicOnly),
+    });
     res.json(result);
   } catch (err) {
     res.status(500).json({ error: sanitizeErrorForClient(err) });

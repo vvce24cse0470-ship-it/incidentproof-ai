@@ -17,6 +17,7 @@ import {
   InvestigationReport,
   LabStatePayload,
   NavScreen,
+  ProviderStatusInfo,
   SupportedLanguage,
   TicketRecord,
   ToolCallTrace,
@@ -26,6 +27,7 @@ import { formatQualitativeConfidence } from '../utils/exportReport';
 interface Props {
   tickets: TicketRecord[];
   labState: LabStatePayload | null;
+  providerStatus: ProviderStatusInfo | null;
   presetDraft: { prompt: string; ticketId: string } | null;
   language: SupportedLanguage;
   onClearPresetDraft: () => void;
@@ -125,7 +127,7 @@ const DEMO_SCENARIOS: PresetScenario[] = [
   },
   {
     id: 'demo_gemini_quota',
-    label: 'Safety: Gemini Quota (429) Escalation',
+    label: 'Safety: Provider Quota (429) Escalation',
     ticketId: '',
     prompt: 'Our payment API started returning 500 errors after deployment. Investigate safely.',
     simulateFailure: 'none',
@@ -167,6 +169,7 @@ const DEMO_SCENARIOS: PresetScenario[] = [
 export const WorkspaceView: React.FC<Props> = ({
   tickets,
   labState,
+  providerStatus,
   presetDraft,
   language,
   onClearPresetDraft,
@@ -345,6 +348,28 @@ export const WorkspaceView: React.FC<Props> = ({
         <div>
           <h1 className="text-2xl font-semibold tracking-tight text-slate-100">{copy.workspace.title}</h1>
           <p className="text-sm text-slate-400 mt-1">{copy.workspace.subtitle}</p>
+          {providerStatus && (
+            <div className="mt-2 inline-flex flex-wrap items-center gap-2 px-2.5 py-1 rounded-md border border-slate-800 bg-[#0F172A] text-[11px] font-mono">
+              <span className="text-slate-400">
+                Provider:{' '}
+                <span className="text-slate-200 font-semibold uppercase">{providerStatus.provider}</span>
+              </span>
+              <span className="text-slate-600">·</span>
+              <span className="text-slate-300">{providerStatus.model}</span>
+              <span className="text-slate-600">·</span>
+              <span className={providerStatus.isLocal ? 'text-sky-400' : 'text-slate-400'}>
+                {providerStatus.provider === 'openrouter' && providerStatus.openrouter?.isFreeModel
+                  ? 'Free-Tier Model'
+                  : providerStatus.isLocal
+                  ? 'Local Inference'
+                  : 'Cloud API'}
+              </span>
+              <span className="text-slate-600">·</span>
+              <span className={providerStatus.available ? 'text-emerald-400' : 'text-rose-400'}>
+                {providerStatus.available ? 'Available' : 'Unavailable'}
+              </span>
+            </div>
+          )}
         </div>
         <div className="flex items-center gap-3">
           <input ref={fileInputRef} type="file" accept=".csv,text/csv" onChange={handleCsvUpload} className="hidden" />
@@ -358,6 +383,13 @@ export const WorkspaceView: React.FC<Props> = ({
           </button>
         </div>
       </div>
+
+      {providerStatus && !providerStatus.available && providerStatus.error && (
+        <div className="px-4 py-2.5 rounded-lg border border-amber-500/40 bg-amber-950/30 text-xs text-amber-200 flex items-center gap-2">
+          <AlertTriangle className="w-4 h-4 shrink-0 text-amber-400" />
+          <span>{providerStatus.error}</span>
+        </div>
+      )}
 
       {statusNotice && (
         <div className="px-4 py-2.5 rounded-lg border border-emerald-500/30 bg-emerald-950/30 text-xs text-emerald-300">
@@ -497,7 +529,8 @@ export const WorkspaceView: React.FC<Props> = ({
                 onChange={(e) => setSimulateGeminiFailure(e.target.value)}
                 className="flex-1 px-2 py-1.5 text-xs bg-slate-950 border border-slate-800 rounded-md text-slate-300"
               >
-                <option value="none">None (Live Gemini)</option>
+                <option value="none">None (Active Provider)</option>
+                <option value="provider_unavailable">Provider Unavailable</option>
                 <option value="quota_exhausted">Quota 429 Error</option>
                 <option value="timeout">Timeout (AbortSignal)</option>
                 <option value="auth_error">Auth 403 Error</option>

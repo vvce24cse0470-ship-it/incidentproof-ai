@@ -1,5 +1,6 @@
 import { FunctionDeclaration, GoogleGenAI, Type } from '@google/genai';
-import { GEMINI_CALL_TIMEOUT_MS, GEMINI_MODEL, MAX_GEMINI_RETRIES } from '../config.ts';
+import { GEMINI_CALL_TIMEOUT_MS, getGeminiModel, MAX_GEMINI_RETRIES } from '../config.ts';
+import { LlmApiError, SimulatedLlmFailure } from './llmTypes.ts';
 import { sanitizeErrorForClient } from './safety.ts';
 
 export type GeminiErrorCategory =
@@ -11,24 +12,15 @@ export type GeminiErrorCategory =
   | 'network_error'
   | 'unknown';
 
-export type SimulatedGeminiFailure =
-  | 'none'
-  | 'quota_exhausted'
-  | 'timeout'
-  | 'auth_error'
-  | 'invalid_model_output'
-  | 'malformed_tool_call'
-  | 'empty_response';
+export type SimulatedGeminiFailure = SimulatedLlmFailure;
 
-export class GeminiApiError extends Error {
-  category: GeminiErrorCategory;
-  retryable: boolean;
+export class GeminiApiError extends LlmApiError {
+  declare category: GeminiErrorCategory;
 
   constructor(category: GeminiErrorCategory, message: string, retryable = false) {
-    super(sanitizeErrorForClient(message));
+    super('gemini', category, sanitizeErrorForClient(message), retryable);
     this.name = 'GeminiApiError';
     this.category = category;
-    this.retryable = retryable;
   }
 }
 
@@ -79,7 +71,7 @@ export function classifyGeminiError(err: unknown): GeminiApiError {
   if (lower.includes('404') || lower.includes('not_found') || lower.includes('invalid argument') || lower.includes('400')) {
     return new GeminiApiError(
       'model_error',
-      `Gemini model/request error (${GEMINI_MODEL}): ${msg.slice(0, 220)}`,
+      `Gemini model/request error (${getGeminiModel()}): ${msg.slice(0, 220)}`,
       false
     );
   }
@@ -132,6 +124,9 @@ async function executeWithTimeoutAndRetry<T>(
   operation: (signal: AbortSignal) => Promise<T>
 ): Promise<T> {
   if (simulateFailure && simulateFailure !== 'none') {
+    if (simulateFailure === 'provider_unavailable') {
+      throw new GeminiApiError('network_error', 'Simulated Gemini provider unavailable (HTTP 503).', false);
+    }
     if (simulateFailure === 'quota_exhausted') {
       throw new GeminiApiError('quota_exhausted', 'Simulated 429 RESOURCE_EXHAUSTED quota exhaustion.', false);
     }
@@ -196,7 +191,7 @@ export async function generateStructuredJson<T>(params: {
     async (signal) => {
       const ai = getGeminiClient();
       const resp = await ai.models.generateContent({
-        model: GEMINI_MODEL,
+        model: getGeminiModel(),
         contents: params.prompt,
         config: {
           systemInstruction: params.systemInstruction,
@@ -245,7 +240,7 @@ export async function generateToolDecisionStep(params: {
     async (signal) => {
       const ai = getGeminiClient();
       const resp = await ai.models.generateContent({
-        model: GEMINI_MODEL,
+        model: getGeminiModel(),
         contents: params.contents as any,
         config: {
           systemInstruction: params.systemInstruction,
@@ -275,7 +270,7 @@ export async function generateWebSearchGrounded(query: string): Promise<{
   return executeWithTimeoutAndRetry(GEMINI_CALL_TIMEOUT_MS, MAX_GEMINI_RETRIES, undefined, async (signal) => {
     const ai = getGeminiClient();
     const resp = await ai.models.generateContent({
-      model: GEMINI_MODEL,
+      model: getGeminiModel(),
       contents: `Search public official documentation for: ${query}. Summarize factual technical findings concisely and note clearly that this is external public information.`,
       config: {
         tools: [{ googleSearch: {} }],

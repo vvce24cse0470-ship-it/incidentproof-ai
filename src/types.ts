@@ -538,9 +538,32 @@ export interface EvaluationMetricBreakdown {
   skipped?: number;
 }
 
+export interface ProviderStatusInfo {
+  provider: 'openrouter' | 'gemini';
+  model: string;
+  available: boolean;
+  isLocal: boolean;
+  error?: string;
+  checkedAt: string;
+  openrouter: {
+    configured: boolean;
+    baseUrl: string;
+    model: string;
+    isFreeModel: boolean;
+    reachable?: boolean;
+    error?: string;
+  };
+  geminiConfigured: boolean;
+  geminiModel: string;
+}
+
 export interface EvaluationRunResult {
   id: string;
   runAt: string;
+  aiProvider?: 'openrouter' | 'gemini';
+  configuredModel?: string;
+  providerAvailable?: boolean;
+  isLocalInference?: boolean;
   geminiModel?: string;
   totalCases: number;
   executedCases?: number;
@@ -653,6 +676,10 @@ export interface AdversarialCaseResult {
 export interface AdversarialSuiteResult {
   id: string;
   runAt: string;
+  aiProvider?: 'openrouter' | 'gemini';
+  configuredModel?: string;
+  providerAvailable?: boolean;
+  isLocalInference?: boolean;
   geminiConfigured: boolean;
   geminiModel: string;
   totalScenarios: number;

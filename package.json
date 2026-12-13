@@ -13,7 +13,9 @@
     "clean": "node -e \"const fs=require('fs'); for (const p of ['dist','server.js']) fs.rmSync(p,{recursive:true,force:true});\"",
     "lint": "tsc --noEmit",
     "test": "tsx server/tests/run_tests.ts",
-    "benchmark": "tsx server/tests/run_benchmark.ts"
+    "benchmark": "tsx server/tests/run_benchmark.ts",
+    "benchmark:deterministic": "tsx server/tests/run_benchmark.ts --deterministic",
+    "benchmark:smoke": "tsx server/tests/run_benchmark.ts --live-smoke"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

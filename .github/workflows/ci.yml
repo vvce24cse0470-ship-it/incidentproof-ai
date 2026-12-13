@@ -60,13 +60,17 @@ jobs:
             console.log('Production startup + SIGTERM shutdown verified.');
           "
 
-  live-gemini-smoke:
-    name: Live Gemini Evaluation (Secret-Gated)
+  live-openrouter-smoke:
+    name: Live OpenRouter Smoke (Secret-Gated)
     runs-on: ubuntu-latest
     needs: verify
-    if: ${{ secrets.GEMINI_API_KEY != '' }}
+    if: ${{ secrets.OPENROUTER_API_KEY != '' }}
     env:
-      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      AI_PROVIDER: openrouter
+      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+      OPENROUTER_BASE_URL: https://openrouter.ai/api/v1
+      OPENROUTER_MODEL: openrouter/free
+      RUN_LIVE_TESTS: '1'
 
     steps:
       - name: Checkout repository
@@ -85,5 +89,5 @@ jobs:
             npm install --no-audit --no-fund
           fi
 
-      - name: Run live Gemini & full test suite
-        run: npm test
+      - name: Run live OpenRouter smoke & full test suite
+        run: npm test && npm run benchmark:smoke

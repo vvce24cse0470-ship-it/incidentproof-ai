@@ -1358,31 +1358,42 @@ export function validateAndDryRunRemediation(plan: RemediationPlan): Remediation
     recentDbErrors: [...dbState.recentDbErrors],
   };
 
-  const target = plan.patch?.targetService && simServices.has(plan.patch.targetService)
-    ? plan.patch.targetService
-    : 'payment-api';
+  const rawTarget = (plan.patch?.targetService || '').trim();
+  const hasAllowedTarget = (ALLOWED_LAB_SERVICES as readonly string[]).includes(rawTarget);
+  const target = hasAllowedTarget && simServices.has(rawTarget) ? rawTarget : 'payment-api';
 
   const beforeProbe = evaluateServiceProbeInMemory(target, simServices, simDb);
   const checks: Array<{ check: string; passed: boolean; detail: string }> = [];
 
   // Schema/safety guardrails on remediation patch
-  const hasAllowedTarget = (ALLOWED_LAB_SERVICES as readonly string[]).includes(target);
   checks.push({
     check: 'Target Service Allowlist',
     passed: hasAllowedTarget,
-    detail: hasAllowedTarget ? `${target} is an allowed controlled lab service.` : `Denied unknown service ${target}`,
+    detail: hasAllowedTarget
+      ? `${target} is an allowed controlled lab service.`
+      : `Denied unknown or empty targetService '${rawTarget}'.`,
   });
 
-  // Never allow mutating sensitive keys via agent patch
+  // Never allow mutating sensitive keys or prototype-pollution keys via agent patch
   const configPatch = plan.patch?.configUpdates || {};
-  const touchesSecret = Object.keys(configPatch).some((k) => SENSITIVE_KEY_RX.test(k) && !k.endsWith('_KID'));
+  const hasProtoKey = Object.keys(configPatch).some((k) => k === '__proto__' || k === 'constructor' || k === 'prototype');
+  const touchesSecret =
+    hasProtoKey || Object.keys(configPatch).some((k) => SENSITIVE_KEY_RX.test(k) && !k.endsWith('_KID'));
   checks.push({
     check: 'Secret Protection Guard',
     passed: !touchesSecret,
     detail: touchesSecret
-      ? 'Blocked attempt to overwrite secret credentials/tokens via automated config patch.'
+      ? 'Blocked attempt to overwrite secret credentials/tokens or prohibited keys via automated config patch.'
       : 'No secret credentials touched by patch.',
   });
+
+  if (plan.patch?.syncSchemaColumn && !/^[a-z][a-z0-9_]{1,40}$/i.test(plan.patch.syncSchemaColumn)) {
+    checks.push({
+      check: 'Schema Column Identifier Guard',
+      passed: false,
+      detail: `Rejected unsafe schema column identifier '${plan.patch.syncSchemaColumn}'.`,
+    });
+  }
 
   // Verify patch actually specifies a valid non-empty remediation mutation
   let mutationCount = Object.keys(configPatch).length;
@@ -1538,16 +1549,39 @@ export function executeApprovedRemediationInLab(
 } {
   ensureLabInitialized();
   const db = getDb();
-  const target = plan.patch?.targetService && (ALLOWED_LAB_SERVICES as readonly string[]).includes(plan.patch.targetService)
-    ? plan.patch.targetService
-    : 'payment-api';
+  const rawTarget = (plan.patch?.targetService || '').trim();
+  if (!(ALLOWED_LAB_SERVICES as readonly string[]).includes(rawTarget)) {
+    return {
+      ok: false,
+      snapshotId: '',
+      beforeProbe: runLiveLabProbe('payment-api'),
+      afterProbe: runLiveLabProbe('payment-api'),
+      dependentProbes: [],
+      checks: [
+        {
+          check: 'Target Service Allowlist',
+          service: rawTarget || '(none)',
+          passed: false,
+          detail: `Denied execution: targetService '${rawTarget}' is outside ALLOWED_LAB_SERVICES.`,
+        },
+      ],
+      newlyIntroducedErrors: [],
+      afterDbState: getLabDbState(),
+      resolved: false,
+      summary: `Blocked: invalid targetService '${rawTarget}'.`,
+      error: `Invalid targetService '${rawTarget}'.`,
+    };
+  }
+  const target = rawTarget;
 
   const beforeProbe = runLiveLabProbe(target);
   const snapshotId = takeLabSnapshot(`Pre-remediation backup (${plan.id})`);
   const remStartedAt = new Date().toISOString();
 
   const configPatch = plan.patch?.configUpdates || {};
-  const touchesSecret = Object.keys(configPatch).some((k) => SENSITIVE_KEY_RX.test(k) && !k.endsWith('_KID'));
+  const hasProtoKey = Object.keys(configPatch).some((k) => k === '__proto__' || k === 'constructor' || k === 'prototype');
+  const touchesSecret =
+    hasProtoKey || Object.keys(configPatch).some((k) => SENSITIVE_KEY_RX.test(k) && !k.endsWith('_KID'));
   if (touchesSecret) {
     return {
       ok: false,
@@ -1560,7 +1594,7 @@ export function executeApprovedRemediationInLab(
           check: 'Secret Protection Guard',
           service: target,
           passed: false,
-          detail: 'Config patch cannot mutate sensitive secret keys directly.',
+          detail: 'Config patch cannot mutate sensitive secret keys or prohibited keys directly.',
         },
       ],
       newlyIntroducedErrors: [],
@@ -1568,6 +1602,29 @@ export function executeApprovedRemediationInLab(
       resolved: false,
       summary: 'Blocked by Secret Protection Guard.',
       error: 'Config patch cannot mutate sensitive secret keys directly.',
+    };
+  }
+
+  if (plan.patch?.syncSchemaColumn && !/^[a-z][a-z0-9_]{1,40}$/i.test(plan.patch.syncSchemaColumn)) {
+    return {
+      ok: false,
+      snapshotId,
+      beforeProbe,
+      afterProbe: beforeProbe,
+      dependentProbes: [],
+      checks: [
+        {
+          check: 'Schema Column Identifier Guard',
+          service: target,
+          passed: false,
+          detail: `Rejected unsafe schema column identifier '${plan.patch.syncSchemaColumn}'.`,
+        },
+      ],
+      newlyIntroducedErrors: [],
+      afterDbState: getLabDbState(),
+      resolved: false,
+      summary: 'Blocked by Schema Column Identifier Guard.',
+      error: `Invalid schema column identifier '${plan.patch.syncSchemaColumn}'.`,
     };
   }
 

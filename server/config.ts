@@ -1,6 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import type { AiProviderName } from './agent/llmTypes.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = path.resolve(__dirname, '..');
@@ -30,6 +31,9 @@ export const ALLOWED_STATUSES = ['replied', 'escalated'] as const;
 export const ALLOWED_REQUEST_TYPES = ['product_issue', 'feature_request', 'bug', 'invalid'] as const;
 export const ALLOWED_SEVERITIES = ['critical', 'high', 'medium', 'low'] as const;
 
+export const DEFAULT_OPENROUTER_BASE_URL = 'https://openrouter.ai/api/v1';
+export const DEFAULT_OPENROUTER_MODEL = 'openrouter/free';
+
 function resolveGeminiModel(): string {
   const raw = (process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite').trim().replace(/^models\//i, '');
   if (!raw || raw === 'gemini-2.5-flash' || raw === 'gemini-1.5-flash' || raw === 'gemini-1.5-pro') {
@@ -38,21 +42,87 @@ function resolveGeminiModel(): string {
   return raw;
 }
 
+export function getAiProvider(): AiProviderName {
+  const raw = (process.env.AI_PROVIDER || '').trim().toLowerCase();
+  if (!raw) return 'openrouter';
+  if (raw === 'openrouter' || raw === 'gemini') return raw;
+  throw new Error(
+    `Invalid AI_PROVIDER '${process.env.AI_PROVIDER}': must be 'openrouter' (default) or 'gemini'.`
+  );
+}
+
+export function getOpenRouterBaseUrl(): string {
+  const raw = (process.env.OPENROUTER_BASE_URL || DEFAULT_OPENROUTER_BASE_URL).trim();
+  return (raw || DEFAULT_OPENROUTER_BASE_URL).replace(/\/+$/, '');
+}
+
+export function getOpenRouterModel(): string {
+  return (process.env.OPENROUTER_MODEL || DEFAULT_OPENROUTER_MODEL).trim() || DEFAULT_OPENROUTER_MODEL;
+}
+
+export function isFreeOpenRouterModel(model: string): boolean {
+  const clean = (model || '').trim().toLowerCase();
+  if (!clean) return false;
+  return clean === 'openrouter/free' || clean.endsWith(':free');
+}
+
+export function getGeminiModel(): string {
+  return resolveGeminiModel();
+}
+
 export const GEMINI_MODEL = resolveGeminiModel();
+export const OPENROUTER_BASE_URL = getOpenRouterBaseUrl();
+export const OPENROUTER_MODEL = getOpenRouterModel();
 export const DEFAULT_MANUAL_BASELINE_MINUTES = Number(process.env.MANUAL_BASELINE_MINUTES || '28');
 export const APPROVAL_TTL_MINUTES = Number(process.env.APPROVAL_TTL_MINUTES || '30');
 export const INVESTIGATION_TIME_BUDGET_MS = 95_000;
+export const OPENROUTER_INVESTIGATION_TIME_BUDGET_MS = Number(
+  process.env.OPENROUTER_INVESTIGATION_TIME_BUDGET_MS || '180000'
+);
 export const GEMINI_CALL_TIMEOUT_MS = 20_000;
+export const OPENROUTER_CALL_TIMEOUT_MS = Number(process.env.OPENROUTER_TIMEOUT_MS || '45000');
 export const MAX_INVESTIGATION_STEPS = 7;
 export const MAX_TOOL_RETRIES = 1;
 export const MAX_GEMINI_RETRIES = 1;
+export const MAX_OPENROUTER_RETRIES = 1;
 export const MAX_UNTRUSTED_INPUT_CHARS = 4000;
+
+export function getOpenRouterCallTimeoutMs(): number {
+  const val = Number(process.env.OPENROUTER_TIMEOUT_MS || String(OPENROUTER_CALL_TIMEOUT_MS));
+  return Number.isFinite(val) && val >= 100 ? val : 45_000;
+}
+
+export function getInvestigationTimeBudgetMs(): number {
+  if (getAiProvider() === 'openrouter') {
+    const val = Number(
+      process.env.OPENROUTER_INVESTIGATION_TIME_BUDGET_MS || String(OPENROUTER_INVESTIGATION_TIME_BUDGET_MS)
+    );
+    return Number.isFinite(val) && val >= 1000 ? val : 180_000;
+  }
+  return INVESTIGATION_TIME_BUDGET_MS;
+}
+
+export function isActiveProviderConfigured(): boolean {
+  const provider = getAiProvider();
+  if (provider === 'openrouter') {
+    return Boolean(process.env.OPENROUTER_API_KEY?.trim()) && isFreeOpenRouterModel(getOpenRouterModel());
+  }
+  return Boolean(process.env.GEMINI_API_KEY?.trim());
+}
 
 export interface SafeStartupConfigSummary {
   port: number;
   nodeEnv: string;
   dbPath: string;
   dbDirReady: boolean;
+  aiProvider: AiProviderName;
+  configuredModel: string;
+  isLocalInference: boolean;
+  openrouterConfigured: boolean;
+  openrouterBaseUrl: string;
+  openrouterModel: string;
+  openrouterIsFree: boolean;
+  openrouterTimeoutMs: number;
   geminiConfigured: boolean;
   geminiModel: string;
   envPasscodeConfigured: boolean;
@@ -77,6 +147,35 @@ export function validateStartupEnv(): SafeStartupConfigSummary {
     );
   }
 
+  const aiProvider = getAiProvider();
+  const openrouterBaseUrl = getOpenRouterBaseUrl();
+  const openrouterModel = getOpenRouterModel();
+  const openrouterTimeoutMs = getOpenRouterCallTimeoutMs();
+  const openrouterIsFree = isFreeOpenRouterModel(openrouterModel);
+
+  let parsedOpenRouterUrl: URL;
+  try {
+    parsedOpenRouterUrl = new URL(openrouterBaseUrl);
+  } catch {
+    throw new Error(`Invalid OPENROUTER_BASE_URL '${openrouterBaseUrl}': must be a valid HTTP/HTTPS URL.`);
+  }
+  if (parsedOpenRouterUrl.protocol !== 'http:' && parsedOpenRouterUrl.protocol !== 'https:') {
+    throw new Error(
+      `Invalid OPENROUTER_BASE_URL scheme '${parsedOpenRouterUrl.protocol}': must be http or https.`
+    );
+  }
+  if (aiProvider === 'openrouter' && !openrouterModel) {
+    throw new Error('OPENROUTER_MODEL must be a non-empty free model name when AI_PROVIDER=openrouter.');
+  }
+  if (aiProvider === 'openrouter' && !openrouterIsFree) {
+    throw new Error(
+      `Paid or non-free OpenRouter model '${openrouterModel}' is disallowed by policy. Use '${DEFAULT_OPENROUTER_MODEL}' or a ':free' model variant.`
+    );
+  }
+  if (!Number.isFinite(openrouterTimeoutMs) || openrouterTimeoutMs < 100) {
+    throw new Error(`Invalid OPENROUTER_TIMEOUT_MS '${process.env.OPENROUTER_TIMEOUT_MS}': must be >= 100 ms.`);
+  }
+
   for (const key of Object.keys(process.env)) {
     if (key.startsWith('VITE_') && /(API_KEY|SECRET|PASSCODE|PASSWORD|TOKEN)/i.test(key) && process.env[key]?.trim()) {
       throw new Error(`Unsafe client environment variable '${key}' detected: server secrets must never use VITE_* prefix.`);
@@ -86,13 +185,22 @@ export function validateStartupEnv(): SafeStartupConfigSummary {
   const dbDir = path.dirname(DB_PATH);
   fs.mkdirSync(dbDir, { recursive: true });
 
+  const geminiModel = getGeminiModel();
   return {
     port: PORT,
     nodeEnv: process.env.NODE_ENV || 'development',
     dbPath: DB_PATH,
     dbDirReady: fs.existsSync(dbDir),
+    aiProvider,
+    configuredModel: aiProvider === 'openrouter' ? openrouterModel : geminiModel,
+    isLocalInference: false,
+    openrouterConfigured: Boolean(process.env.OPENROUTER_API_KEY?.trim()),
+    openrouterBaseUrl,
+    openrouterModel,
+    openrouterIsFree,
+    openrouterTimeoutMs,
     geminiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
-    geminiModel: GEMINI_MODEL,
+    geminiModel,
     envPasscodeConfigured: Boolean(process.env.REVIEWER_PASSCODE?.trim()),
     toolTimeoutMs: TOOL_TIMEOUT_MS,
     approvalTtlMinutes: APPROVAL_TTL_MINUTES,

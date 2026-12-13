@@ -20,6 +20,7 @@ export function formatQualitativeConfidence(
 
 function redactExportText(raw: string): string {
   return String(raw || '')
+    .replace(/sk-or-(?:v1-)?[0-9A-Za-z\-_]{16,}/g, '[REDACTED_OPENROUTER_KEY]')
     .replace(/AIza[0-9A-Za-z\-_]{20,}/g, '[REDACTED_GOOGLE_KEY]')
     .replace(/(?:sk_live|sk_test|whsec|jwk_live)_[0-9A-Za-z_\-]+/g, '[REDACTED_CREDENTIAL]')
     .replace(/SYNTHETIC_PLACEHOLDER_DO_NOT_USE/g, '[REDACTED]')

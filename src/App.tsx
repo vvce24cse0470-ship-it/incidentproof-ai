@@ -29,6 +29,7 @@ import {
   LabStatePayload,
   NavScreen,
   OutboxEmail,
+  ProviderStatusInfo,
   SupportedLanguage,
   TicketRecord,
 } from './types';
@@ -46,27 +47,50 @@ export default function App() {
   const [activeReport, setActiveReport] = useState<InvestigationReport | null>(null);
   const [approvals, setApprovals] = useState<ApprovalRequest[]>([]);
   const [outbox, setOutbox] = useState<OutboxEmail[]>([]);
+  const [providerStatus, setProviderStatus] = useState<ProviderStatusInfo | null>(null);
   const [presetRequestDraft, setPresetRequestDraft] = useState<{ prompt: string; ticketId: string } | null>(null);
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const [isInitialLoading, setIsInitialLoading] = useState<boolean>(true);
+  const [probingProvider, setProbingProvider] = useState<boolean>(false);
+
+  const probeProvider = async () => {
+    setProbingProvider(true);
+    try {
+      const resp = await fetch('/api/provider/status?probe=1', { credentials: 'include' });
+      if (resp.ok) {
+        setProviderStatus(await resp.json());
+      }
+    } catch {
+      // Handled via providerStatus error state
+    } finally {
+      setProbingProvider(false);
+    }
+  };
 
   const refreshAuth = useCallback(async () => {
     try {
       const resp = await fetch('/api/auth/status', { credentials: 'include' });
       if (resp.ok) setAuthStatus(await resp.json());
     } catch (err) {
-      console.error('Failed to check auth status:', err);
+      setSyncError(err instanceof Error ? err.message : 'Failed to verify reviewer session.');
     }
   }, []);
 
   const refreshAll = useCallback(async () => {
+    setSyncError(null);
     try {
-      const [dashRes, labRes, tktRes, invRes, aprRes, authRes] = await Promise.all([
+      const [dashRes, labRes, tktRes, invRes, aprRes, authRes, provRes] = await Promise.all([
         fetch('/api/dashboard', { credentials: 'include' }),
         fetch('/api/lab/state', { credentials: 'include' }),
         fetch('/api/tickets', { credentials: 'include' }),
         fetch('/api/investigations', { credentials: 'include' }),
         fetch('/api/approvals', { credentials: 'include' }),
         fetch('/api/auth/status', { credentials: 'include' }),
+        fetch('/api/provider/status', { credentials: 'include' }),
       ]);
+      if (!dashRes.ok || !labRes.ok || !provRes.ok) {
+        setSyncError('Backend API sync partially failed. Verify server health and retry.');
+      }
       if (dashRes.ok) setDashboard(await dashRes.json());
       if (labRes.ok) setLabState(await labRes.json());
       if (tktRes.ok) {
@@ -90,8 +114,13 @@ export default function App() {
       if (authRes.ok) {
         setAuthStatus(await authRes.json());
       }
+      if (provRes.ok) {
+        setProviderStatus(await provRes.json());
+      }
     } catch (err) {
-      console.error('Failed to sync state:', err);
+      setSyncError(err instanceof Error ? err.message : 'Failed to connect to IncidentProof API.');
+    } finally {
+      setIsInitialLoading(false);
     }
   }, []);
 
@@ -177,6 +206,44 @@ export default function App() {
         </div>
 
         <div className="p-5 border-t border-slate-800 space-y-3">
+          {providerStatus && (
+            <div className="px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-[11px] space-y-1">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-400 uppercase font-mono">
+                  {providerStatus.provider}
+                  {providerStatus.provider === 'openrouter' && providerStatus.openrouter?.isFreeModel
+                    ? ' · FREE'
+                    : providerStatus.isLocal
+                    ? ' · LOCAL'
+                    : ' · CLOUD'}
+                </span>
+                <span
+                  className={`font-mono font-semibold ${
+                    providerStatus.available ? 'text-emerald-400' : 'text-rose-400'
+                  }`}
+                >
+                  {providerStatus.available ? 'READY' : 'UNAVAILABLE'}
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-mono text-slate-200 truncate" title={providerStatus.model}>
+                  {providerStatus.model}
+                </span>
+                <button
+                  type="button"
+                  disabled={probingProvider}
+                  onClick={probeProvider}
+                  className="text-[10px] font-mono text-sky-400 hover:underline disabled:opacity-50 cursor-pointer shrink-0"
+                >
+                  {probingProvider ? 'Checking...' : 'Check'}
+                </button>
+              </div>
+              {!providerStatus.available && providerStatus.error && (
+                <div className="text-[10px] text-amber-300 leading-snug">{providerStatus.error}</div>
+              )}
+            </div>
+          )}
+
           <button
             type="button"
             onClick={() => handleSelectNav('approvals')}
@@ -237,7 +304,7 @@ export default function App() {
                 a.remove();
                 URL.revokeObjectURL(url);
               } catch (err) {
-                console.error('ZIP download failed:', err);
+                setSyncError(err instanceof Error ? `ZIP download failed: ${err.message}` : 'ZIP download failed.');
               }
             }}
             className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-medium rounded-lg border border-slate-700 bg-slate-900 text-slate-200 hover:bg-slate-800 transition-colors cursor-pointer"
@@ -253,6 +320,23 @@ export default function App() {
 
       {/* Main Content Viewport */}
       <main className="flex-1 min-w-0 p-5 sm:p-8 lg:p-10 max-w-7xl mx-auto w-full">
+        {syncError && (
+          <div className="mb-5 px-4 py-2.5 rounded-lg border border-rose-500/40 bg-rose-950/30 text-xs text-rose-200 flex items-center justify-between gap-3">
+            <span>{syncError}</span>
+            <button
+              type="button"
+              onClick={refreshAll}
+              className="px-2.5 py-1 rounded border border-rose-400/40 text-rose-100 hover:bg-rose-900/40 cursor-pointer shrink-0"
+            >
+              Retry Sync
+            </button>
+          </div>
+        )}
+        {isInitialLoading && !dashboard && !labState ? (
+          <div className="py-16 text-center text-sm font-mono text-slate-400">
+            Loading IncidentProof AI telemetry, knowledge index, and provider status...
+          </div>
+        ) : null}
         {screen === 'dashboard' && (
           <DashboardView
             data={dashboard}
@@ -273,6 +357,7 @@ export default function App() {
           <WorkspaceView
             tickets={tickets}
             labState={labState}
+            providerStatus={providerStatus}
             presetDraft={presetRequestDraft}
             language={language}
             onClearPresetDraft={() => setPresetRequestDraft(null)}
@@ -307,7 +392,7 @@ export default function App() {
 
         {screen === 'knowledge_base' && <KnowledgeBaseView language={language} />}
 
-        {screen === 'evaluation' && <EvaluationCenterView language={language} />}
+        {screen === 'evaluation' && <EvaluationCenterView language={language} providerStatus={providerStatus} />}
 
         {screen === 'memory' && (
           <MemoryView

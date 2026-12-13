@@ -1,0 +1,29 @@
+services:
+  - type: web
+    name: incidentproof-ai
+    runtime: node
+    plan: free
+    buildCommand: npm install && npm run build
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: AI_PROVIDER
+        value: openrouter
+      - key: OPENROUTER_BASE_URL
+        value: https://openrouter.ai/api/v1
+      - key: OPENROUTER_MODEL
+        value: openrouter/free
+      - key: OPENROUTER_API_KEY
+        sync: false
+      - key: REVIEWER_PASSCODE
+        sync: false
+      - key: APPROVAL_TTL_MINUTES
+        value: "30"
+      - key: MANUAL_BASELINE_MINUTES
+        value: "28"
+      - key: TOOL_TIMEOUT_MS
+        value: "8000"
+      - key: DB_PATH
+        value: /tmp/incidentproof.db

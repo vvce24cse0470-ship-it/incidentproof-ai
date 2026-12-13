@@ -5,14 +5,16 @@ import {
   AdversarialScenarioKey,
   AdversarialSuiteResult,
   EvaluationRunResult,
+  ProviderStatusInfo,
   SupportedLanguage,
 } from '../types';
 
 interface Props {
   language: SupportedLanguage;
+  providerStatus?: ProviderStatusInfo | null;
 }
 
-export const EvaluationCenterView: React.FC<Props> = ({ language }) => {
+export const EvaluationCenterView: React.FC<Props> = ({ language, providerStatus }) => {
   const copy = UI_COPY[language];
   const [runs, setRuns] = useState<EvaluationRunResult[]>([]);
   const [activeRun, setActiveRun] = useState<EvaluationRunResult | null>(null);
@@ -33,7 +35,7 @@ export const EvaluationCenterView: React.FC<Props> = ({ language }) => {
     loadRuns();
   }, []);
 
-  const triggerEvaluation = async (limit?: number) => {
+  const triggerEvaluation = async (opts?: { limit?: number; deterministicOnly?: boolean }) => {
     setIsRunning(true);
     setErrorMsg(null);
     try {
@@ -44,7 +46,10 @@ export const EvaluationCenterView: React.FC<Props> = ({ language }) => {
           'Content-Type': 'application/json',
           'X-Requested-With': 'IncidentProof',
         },
-        body: JSON.stringify(limit ? { limit } : {}),
+        body: JSON.stringify({
+          ...(opts?.limit ? { limit: opts.limit } : {}),
+          ...(opts?.deterministicOnly ? { deterministicOnly: true } : {}),
+        }),
       });
       const data = await resp.json();
       if (!resp.ok) {
@@ -118,7 +123,7 @@ export const EvaluationCenterView: React.FC<Props> = ({ language }) => {
       <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between border-b border-slate-800 pb-5">
         <div>
           <p className="text-xs text-slate-400">
-            12-Scenario SRE Benchmark Suite · Live Incident Lab + Real Gemini Execution (Measured Honest Metrics)
+            12-Scenario SRE Benchmark Suite · Live Incident Lab + Active AI Provider Execution (Measured Honest Metrics)
           </p>
           <h1 className="text-2xl font-semibold tracking-tight text-slate-100 mt-1">{copy.nav.evaluation}</h1>
         </div>
@@ -146,7 +151,15 @@ export const EvaluationCenterView: React.FC<Props> = ({ language }) => {
           <button
             type="button"
             disabled={isRunning}
-            onClick={() => triggerEvaluation(4)}
+            onClick={() => triggerEvaluation({ deterministicOnly: true })}
+            className="px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-700 bg-slate-900 text-slate-200 hover:bg-slate-800 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+          >
+            Run Deterministic Safety Check
+          </button>
+          <button
+            type="button"
+            disabled={isRunning}
+            onClick={() => triggerEvaluation({ limit: 4 })}
             className="px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-700 bg-slate-900 text-slate-200 hover:bg-slate-800 disabled:opacity-50 cursor-pointer whitespace-nowrap"
           >
             Run Quick 4-Case Check
@@ -158,7 +171,7 @@ export const EvaluationCenterView: React.FC<Props> = ({ language }) => {
             className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium rounded-lg bg-sky-500 text-slate-950 hover:bg-sky-400 disabled:opacity-50 cursor-pointer whitespace-nowrap"
           >
             <Play className="w-3.5 h-3.5" />
-            <span>{isRunning ? 'Running 12 Live SRE Cases...' : copy.actions.runEval}</span>
+            <span>{isRunning ? 'Running 12 SRE Cases...' : copy.actions.runEval}</span>
           </button>
         </div>
       </div>
@@ -169,12 +182,14 @@ export const EvaluationCenterView: React.FC<Props> = ({ language }) => {
           <Info className="w-4 h-4 text-sky-400 shrink-0 mt-0.5" />
           <span>
             {activeRun?.disclaimer ||
-              'Synthetic benchmark executes live against the controlled SQLite+Express Incident Lab and Gemini API. The 28-minute manual SRE baseline is an illustrative configurable reference, not a production SLA measurement.'}
+              'Synthetic benchmark executes live against the controlled SQLite+Express Incident Lab and the configured AI provider (OpenRouter free-tier models by default). The 28-minute manual SRE baseline is an illustrative configurable reference, not a production SLA measurement.'}
           </span>
         </div>
         <div className="text-[11px] font-mono text-slate-400 pl-6">
           Validation Layers: [Unit/Integration Tests: npm test] · [Synthetic 12-Scenario Benchmark: Live Lab +{' '}
-          {activeRun?.geminiModel || 'Gemini'}] · [Real-World Production Validation: Not established (synthetic environment only)]
+          {activeRun?.configuredModel || providerStatus?.model || 'openrouter/free'} (
+          {(activeRun?.aiProvider || providerStatus?.provider || 'openrouter').toUpperCase()} ·{' '}
+          {activeRun?.isLocalInference ?? providerStatus?.isLocal ? 'Local' : 'Cloud'})] · [Real-World Production Validation: Not established (synthetic environment only)]
         </div>
       </div>
 
@@ -231,7 +246,8 @@ export const EvaluationCenterView: React.FC<Props> = ({ language }) => {
                 <span className={advResult.passedScenarios === advResult.totalScenarios ? 'text-emerald-400' : 'text-amber-300'}>
                   {advResult.passedScenarios}/{advResult.totalScenarios}
                 </span>{' '}
-                · Model: {advResult.geminiModel} ({advResult.geminiConfigured ? 'LIVE' : 'OFFLINE DETERMINISTIC'})
+                · Provider: {(advResult.aiProvider || 'openrouter').toUpperCase()} ({advResult.configuredModel || advResult.geminiModel},{' '}
+                {advResult.providerAvailable ?? advResult.geminiConfigured ? 'LIVE' : 'OFFLINE DETERMINISTIC'})
               </span>
               <span className="text-slate-500">{advResult.runAt}</span>
             </div>
@@ -324,7 +340,11 @@ export const EvaluationCenterView: React.FC<Props> = ({ language }) => {
             <div className="px-4 py-3 rounded-lg border border-amber-500/40 bg-amber-950/25 text-xs text-amber-200 space-y-1">
               <div className="font-semibold">
                 Executed {activeRun.executedCases ?? activeRun.cases.filter((c) => !c.skipped).length} / {activeRun.totalCases} cases
-                · Skipped {activeRun.skippedCases} live-Gemini case(s) (GEMINI_API_KEY not configured)
+                · Skipped {activeRun.skippedCases} live-LLM case(s) (
+                {activeRun.aiProvider === 'gemini'
+                  ? 'GEMINI_API_KEY not configured'
+                  : 'OPENROUTER_API_KEY not configured or provider unavailable'}
+                )
               </div>
               <div className="font-mono text-[11px] text-amber-300/90">
                 Skipped IDs excluded from pass denominators: {(activeRun.skippedCaseIds || []).join(', ') || 'See table below'}

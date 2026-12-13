@@ -42,6 +42,13 @@ export const DashboardView: React.FC<Props> = ({
   const [injectMaliciousLog, setInjectMaliciousLog] = useState<boolean>(false);
   const [probeMap, setProbeMap] = useState<Record<string, LabProbeResult>>({});
   const [labFeedback, setLabFeedback] = useState<string | null>(null);
+  const [labError, setLabError] = useState<string | null>(null);
+  const [auditFilter, setAuditFilter] = useState<string>('');
+  const [expandedAudit, setExpandedAudit] = useState<boolean>(false);
+  const [fullAuditEvents, setFullAuditEvents] = useState<
+    Array<{ id: number; timestamp: string; actor: string; action: string; targetId: string; details: Record<string, unknown> }>
+  >([]);
+  const [auditLoading, setAuditLoading] = useState<boolean>(false);
 
   const avgSeconds = m && m.avgInvestigationMs > 0 ? `${(m.avgInvestigationMs / 1000).toFixed(1)}s` : '—';
   const savedDisplay = m ? `${m.estimatedTimeSavedMinutes} min` : '0 min';
@@ -49,21 +56,42 @@ export const DashboardView: React.FC<Props> = ({
   const snapshot = labState?.snapshot;
   const catalog = labState?.catalog || [];
 
+  const handleLoadFullAudit = async (targetFilter = auditFilter) => {
+    setAuditLoading(true);
+    try {
+      const params = new URLSearchParams({ limit: '100' });
+      if (targetFilter.trim()) params.set('target', targetFilter.trim());
+      const resp = await fetch(`/api/audit?${params.toString()}`, { credentials: 'include' });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const payload = await resp.json();
+      setFullAuditEvents(payload.events || []);
+      setExpandedAudit(true);
+    } catch (err) {
+      setLabError(err instanceof Error ? `Failed to load audit log: ${err.message}` : 'Failed to load audit log.');
+    } finally {
+      setAuditLoading(false);
+    }
+  };
+
   const handleProbeService = async (serviceName: string) => {
+    setLabError(null);
     try {
       const resp = await fetch(`/api/lab/probe/${encodeURIComponent(serviceName)}`, { credentials: 'include' });
       const body = await resp.json();
       if (body.probe) {
         setProbeMap((prev) => ({ ...prev, [serviceName]: body.probe }));
+      } else {
+        setLabError(body.error || `Probe failed for ${serviceName}.`);
       }
     } catch (err) {
-      console.error('Probe failed:', err);
+      setLabError(err instanceof Error ? `Probe error (${serviceName}): ${err.message}` : 'Probe request failed.');
     }
   };
 
   const handleTriggerScenario = async (scenarioId: FailureScenarioId, launchInConsole = false) => {
     setBusyScenario(scenarioId);
     setLabFeedback(null);
+    setLabError(null);
     try {
       const resp = await fetch('/api/lab/trigger', {
         method: 'POST',
@@ -75,6 +103,10 @@ export const DashboardView: React.FC<Props> = ({
         body: JSON.stringify({ scenarioId, injectMaliciousLog, createTicket: true }),
       });
       const res = await resp.json();
+      if (!resp.ok) {
+        setLabError(res.error || 'Failed to trigger failure scenario.');
+        return;
+      }
       setProbeMap({});
       await onRefreshAll();
       const spec = catalog.find((c) => c.id === scenarioId);
@@ -86,6 +118,8 @@ export const DashboardView: React.FC<Props> = ({
       if (launchInConsole && spec) {
         onLaunchScenarioInConsole(spec.promptTemplate, res.incidentTicketId || '');
       }
+    } catch (err) {
+      setLabError(err instanceof Error ? err.message : 'Network error triggering scenario.');
     } finally {
       setBusyScenario(null);
     }
@@ -94,15 +128,23 @@ export const DashboardView: React.FC<Props> = ({
   const handleResetLab = async () => {
     setBusyScenario('reset');
     setLabFeedback(null);
+    setLabError(null);
     try {
-      await fetch('/api/lab/reset', {
+      const resp = await fetch('/api/lab/reset', {
         method: 'POST',
         credentials: 'include',
         headers: { 'X-Requested-With': 'IncidentProof' },
       });
+      if (!resp.ok) {
+        const errData = await resp.json().catch(() => ({}));
+        setLabError(errData.error || 'Failed to reset Incident Lab.');
+        return;
+      }
       setProbeMap({});
       await onRefreshAll();
       setLabFeedback('Incident Lab restored to healthy baseline across all 8 microservices and payment-db.');
+    } catch (err) {
+      setLabError(err instanceof Error ? err.message : 'Network error resetting Incident Lab.');
     } finally {
       setBusyScenario(null);
     }
@@ -163,6 +205,12 @@ export const DashboardView: React.FC<Props> = ({
           </div>
         )}
       </div>
+
+      {labError && (
+        <div className="px-4 py-2.5 rounded-lg border border-rose-500/40 bg-rose-950/30 text-xs text-rose-300">
+          {labError}
+        </div>
+      )}
 
       {labFeedback && (
         <div className="px-4 py-2.5 rounded-lg border border-sky-500/40 bg-sky-950/30 text-xs text-sky-200">
@@ -468,36 +516,68 @@ export const DashboardView: React.FC<Props> = ({
       </div>
 
       {/* Audit Activity Feed */}
-      <div className="bg-[#0F172A] border border-slate-800 rounded-lg p-6">
-        <h2 className="text-base font-semibold text-slate-100 mb-4">{copy.metrics.recentActivity}</h2>
-        {!data?.recentActivity?.length ? (
-          <p className="text-sm text-slate-400">No audit events recorded yet.</p>
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse">
-              <thead>
-                <tr className="border-b border-slate-800 text-xs text-slate-400">
-                  <th className="py-2 pr-4 font-medium">Timestamp</th>
-                  <th className="py-2 pr-4 font-medium">Actor</th>
-                  <th className="py-2 pr-4 font-medium">Action</th>
-                  <th className="py-2 font-medium">Target</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-800/60 text-xs">
-                {data.recentActivity.slice(0, 10).map((ev) => (
-                  <tr key={ev.id} className="hover:bg-slate-800/30">
-                    <td className="py-2.5 pr-4 font-mono tabular-nums text-slate-400 whitespace-nowrap">
-                      {new Date(ev.timestamp).toLocaleTimeString()}
-                    </td>
-                    <td className="py-2.5 pr-4 text-slate-300 font-medium">{ev.actor}</td>
-                    <td className="py-2.5 pr-4 text-slate-200">{ev.action}</td>
-                    <td className="py-2.5 font-mono text-sky-400">{ev.targetId}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+      <div className="bg-[#0F172A] border border-slate-800 rounded-lg p-6 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <h2 className="text-base font-semibold text-slate-100">{copy.metrics.recentActivity}</h2>
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              type="text"
+              value={auditFilter}
+              onChange={(e) => setAuditFilter(e.target.value)}
+              placeholder="Filter target (e.g. TKT-1042, APR-)..."
+              className="px-2.5 py-1 text-xs bg-slate-950 border border-slate-800 rounded-md text-slate-200 placeholder:text-slate-600"
+            />
+            <button
+              type="button"
+              disabled={auditLoading}
+              onClick={() => handleLoadFullAudit(auditFilter)}
+              className="px-3 py-1 text-xs font-medium rounded-md border border-slate-700 bg-slate-900 text-slate-200 hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+            >
+              {auditLoading ? 'Loading...' : expandedAudit ? 'Refresh Full Log' : 'Load Full Audit Log (100)'}
+            </button>
           </div>
-        )}
+        </div>
+        {(() => {
+          const sourceEvents = expandedAudit ? fullAuditEvents : data?.recentActivity || [];
+          const q = auditFilter.trim().toLowerCase();
+          const filtered = q
+            ? sourceEvents.filter(
+                (ev) =>
+                  ev.targetId.toLowerCase().includes(q) ||
+                  ev.action.toLowerCase().includes(q) ||
+                  ev.actor.toLowerCase().includes(q)
+              )
+            : sourceEvents;
+          if (filtered.length === 0) {
+            return <p className="text-sm text-slate-400">No matching audit events recorded yet.</p>;
+          }
+          return (
+            <div className="overflow-x-auto max-h-96 overflow-y-auto">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="border-b border-slate-800 text-xs text-slate-400">
+                    <th className="py-2 pr-4 font-medium">Timestamp</th>
+                    <th className="py-2 pr-4 font-medium">Actor</th>
+                    <th className="py-2 pr-4 font-medium">Action</th>
+                    <th className="py-2 font-medium">Target</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/60 text-xs">
+                  {(expandedAudit ? filtered : filtered.slice(0, 10)).map((ev) => (
+                    <tr key={ev.id} className="hover:bg-slate-800/30">
+                      <td className="py-2.5 pr-4 font-mono tabular-nums text-slate-400 whitespace-nowrap">
+                        {new Date(ev.timestamp).toLocaleString()}
+                      </td>
+                      <td className="py-2.5 pr-4 text-slate-300 font-medium">{ev.actor}</td>
+                      <td className="py-2.5 pr-4 text-slate-200 font-mono">{ev.action}</td>
+                      <td className="py-2.5 font-mono text-sky-400">{ev.targetId}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          );
+        })()}
       </div>
     </div>
   );

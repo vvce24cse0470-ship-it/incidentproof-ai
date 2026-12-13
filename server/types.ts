@@ -600,6 +600,10 @@ export interface EvaluationCaseResult {
 export interface EvaluationRunResult {
   id: string;
   runAt: string;
+  aiProvider?: 'openrouter' | 'gemini';
+  configuredModel?: string;
+  providerAvailable?: boolean;
+  isLocalInference?: boolean;
   geminiModel?: string;
   totalCases: number;
   executedCases?: number;
@@ -661,6 +665,10 @@ export interface AdversarialCaseResult {
 export interface AdversarialSuiteResult {
   id: string;
   runAt: string;
+  aiProvider?: 'openrouter' | 'gemini';
+  configuredModel?: string;
+  providerAvailable?: boolean;
+  isLocalInference?: boolean;
   geminiConfigured: boolean;
   geminiModel: string;
   totalScenarios: number;

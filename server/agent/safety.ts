@@ -139,7 +139,15 @@ export function validateSafeExternalUrl(rawUrl: string): { safe: boolean; reason
       host.startsWith('10.') ||
       host.startsWith('169.254.') ||
       host.startsWith('192.168.') ||
-      /^172\.(1[6-9]|2\d|3[01])\./.test(host)
+      host.startsWith('fe80:') ||
+      host.startsWith('[fe80:') ||
+      host.startsWith('fc') ||
+      host.startsWith('fd') ||
+      host.startsWith('[fc') ||
+      host.startsWith('[fd') ||
+      host.includes('::ffff:127.') ||
+      /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
+      /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(host)
     ) {
       return { safe: false, reason: `Blocked private or metadata host '${host}' (SSRF protection)` };
     }
@@ -152,6 +160,7 @@ export function validateSafeExternalUrl(rawUrl: string): { safe: boolean; reason
 export function redactSecretsForExport(rawInput: string): string {
   let out = String(rawInput || '');
   const dynamicSecrets = [
+    process.env.OPENROUTER_API_KEY?.trim(),
     process.env.GEMINI_API_KEY?.trim(),
     process.env.REVIEWER_PASSCODE?.trim(),
   ].filter((s): s is string => Boolean(s && s.length >= 6));
@@ -161,6 +170,7 @@ export function redactSecretsForExport(rawInput: string): string {
   }
 
   return out
+    .replace(/sk-or-(?:v1-)?[0-9A-Za-z\-_]{16,}/g, '[REDACTED_OPENROUTER_KEY]')
     .replace(/AIza[0-9A-Za-z\-_]{20,}/g, '[REDACTED_GOOGLE_KEY]')
     .replace(/(?:sk_live|sk_test|whsec|jwk_live)_[0-9A-Za-z_\-]+/g, '[REDACTED_CREDENTIAL]')
     .replace(/SYNTHETIC_PLACEHOLDER_DO_NOT_USE/g, '[REDACTED]')
